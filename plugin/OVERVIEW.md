@@ -30,7 +30,7 @@ output, a 5-second grace period does. Starting an already-running project is a n
 | 放大 / 还原 | Switch the log into a full-page modal card (grows to the page height, 540px fallback). The modal shows **all** filtered log lines with **no leading blank padding** (so no empty area above the content) and scrolls inside its own box. Long lines **wrap automatically** (continuation lines start with `  ↩ `; the usable column count is derived from the panel width reported by Winc, calibrated at 6.93 logical px per monospace cell — about 157 columns in the full-page modal and 72 columns in the two-column project card at a 1142px panel, with CJK/wide characters counted as 2 columns; continuation content reserves the 4 columns of the prefix), so lines wrap only when they exceed the actual boundary, nothing is clipped and no horizontal scrollbar appears. With a keyword, the view becomes a one-screen window centred on the current match; **上一个 / 下一个** buttons step through matches (wrapping around) with a `▶ ` marker and a `第 i / n 个匹配 · 窗口 a–b 行` header. Press **Esc** to restore. Project cards are laid out 2 per row (`grow`) |
 | 搜索卡片 / Search | The search box under the Java toolbar has a **查询** button (or press **Enter** in the box): typing only edits the draft; clicking 查询 / pressing Enter applies it. Filters cards by project name (case-insensitive subsequence), PID, and port (live listening port or configured port; numbers match as substrings); space-separated terms combine. **清空搜索** clears the filter; an empty state is shown when nothing matches; select-all and batch start/stop only act on visible cards; MCP-triggered view switches clear the search |
 | 停止日志刷新 / 实时刷新日志 | Freeze the on-screen log view (buffer & disk keep recording) and resume live refresh |
-| 日志路径 / 保存路径 / 恢复默认 logs | Configure the log directory (default `logs` under the data directory, persisted to `config.json`) |
+| 日志设置（工具栏按钮，默认收起） | Collapsible card: checkbox 保存日志文件到磁盘 (`persistLogs`, default on), 日志目录 input, 保存路径 / 恢复默认 logs (default `logs` under the data directory, persisted to `config.json`) |
 | 关闭编辑区面板 | Close the `editor` page tab (open it with `ctrl+alt+shift+j` or the command palette) |
 | JDK | Pick a JDK for the project from a scanned list |
 | 删除 / Remove | Type the project name to confirm |
@@ -82,6 +82,13 @@ output, a 5-second grace period does. Starting an already-running project is a n
   back-pressure → line pump, 64 KiB per-line cap, 500 ms drain on exit) while `logs/<id>.log` is
   still persisted for post-exit / cross-session reads, adopted processes (pipes cannot be
   reattached), the separate test log and `read_logs` / open-file views.
+- Log settings are collapsed by default behind a **日志设置** toolbar button: a card with the
+  **保存日志文件到磁盘** checkbox (`config.json` `persistLogs`, default `true`; disabling keeps
+  logs in the 2000-line in-memory buffer only and greys out open-file / log-dir buttons) plus the
+  log directory input, save and reset buttons.
+- Third tab **MCP 审计**: table of the latest 100 `tools/call` records (UTC time, client, tool,
+  ok/fail, duration, redacted args or error summary) with refresh and open-file buttons; loaded
+  when switching to the tab.
 - MCP-triggered actions switch the panel automatically: `start_project` opens that project's runtime
   log view, `build_project` runs `mvn <buildArgs>` (default project `build_args` or the global build
   setting) and opens the runtime log view, and `run_tests` opens the test-log view for that run

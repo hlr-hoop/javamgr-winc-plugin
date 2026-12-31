@@ -282,6 +282,14 @@ pub struct App {
     log_dir_text: String,
     /// 当前生效的日志路径配置（`config.json` 的 `logDir`，缺省 `logs`，相对数据目录或绝对路径）。
     log_dir: String,
+    /// 是否把日志落盘到日志目录（`config.json` 的 `persistLogs`，缺省 `true`）。
+    /// 关闭后日志只进内存缓冲（每项目 2000 行）：不写 `logs/<id>.log` / `logs/<id>.test.log`，
+    /// 不读旧文件；接管进程与退出后回看不可用。
+    persist_logs: bool,
+    /// 顶部「日志设置」卡片是否展开（纯界面状态，不持久化）。
+    log_settings_open: bool,
+    /// 审计 Tab 最近一次加载的 MCP 调用记录（进入 Tab 或点刷新时读取）。
+    audit_entries: Vec<Value>,
     /// Java 管理 Tab 项目卡片搜索框内容（输入草稿；点「查询」或回车后生效）。
     proj_query: String,
     /// 已生效的项目卡片搜索词（按项目名 / PID / 端口模糊过滤卡片，仅影响显示）。
@@ -308,17 +316,15 @@ impl App {
         let base = store.dir();
         let config = load_config(&base);
         let log_dir = config.log_dir.clone();
+        let persist_logs = config.persist_logs;
         let log_dir_path = resolve_log_dir(&base, &log_dir);
-        let _ = std::fs::create_dir_all(&log_dir_path);
+        if persist_logs {
+            let _ = std::fs::create_dir_all(&log_dir_path);
+        }
         let mut logs = HashMap::new();
         for project in &projects {
-            logs.insert(
-                project.id.clone(),
-                logbuf::LogBuffer::new(
-                    2000,
-                    Some(log_dir_path.join(format!("{}.log", project.id))),
-                ),
-            );
+            let file = persist_logs.then(|| log_dir_path.join(format!("{}.log", project.id)));
+            logs.insert(project.id.clone(), logbuf::LogBuffer::new(2000, file));
         }
         let db_path = base.join("databases.json");
         let db_mtime = file_mtime(&db_path);
@@ -370,6 +376,9 @@ impl App {
             extra_folders: Vec::new(),
             log_dir_text: log_dir.clone(),
             log_dir,
+            persist_logs,
+            log_settings_open: false,
+            audit_entries: Vec::new(),
             proj_query: String::new(),
             proj_applied: String::new(),
             db_search: String::new(),
@@ -439,12 +448,16 @@ impl App {
         for id in &live {
             self.slots.entry(id.clone()).or_default();
         }
-        if let Some(dir) = self.logs_dir_path() {
-            for project in &self.projects {
-                self.logs.entry(project.id.clone()).or_insert_with(|| {
-                    logbuf::LogBuffer::new(2000, Some(dir.join(format!("{}.log", project.id))))
-                });
-            }
+        let dir = if self.persist_logs {
+            self.logs_dir_path()
+        } else {
+            None
+        };
+        for project in &self.projects {
+            let file = dir.as_ref().map(|dir| dir.join(format!("{}.log", project.id)));
+            self.logs
+                .entry(project.id.clone())
+                .or_insert_with(|| logbuf::LogBuffer::new(2000, file));
         }
         page::prune_selection(self);
         self.adopt_running_records();
@@ -499,14 +512,22 @@ impl App {
         self.log_mode.get(id).copied().unwrap_or_default()
     }
 
-    /// 项目的测试日志文件路径（日志目录下 `<id>.test.log`）。
+    /// 项目的测试日志文件路径（日志目录下 `<id>.test.log`）；关闭落盘时返回 `None`
+    /// （不写、不读、不删旧文件）。
     fn test_log_path(&self, id: &str) -> Option<PathBuf> {
+        if !self.persist_logs {
+            return None;
+        }
         self.logs_dir_path()
             .map(|dir| bridge::test_log_file(&dir, id))
     }
 
-    /// 项目的运行日志文件路径（日志目录下 `<id>.log`）。
+    /// 项目的运行日志文件路径（日志目录下 `<id>.log`）；关闭落盘时返回 `None`，
+    /// 让读取统一回退内存缓冲、落盘与清空截断自动跳过。
     fn runtime_log_file(&self, id: &str) -> Option<PathBuf> {
+        if !self.persist_logs {
+            return None;
+        }
         self.logs_dir_path().map(|dir| dir.join(format!("{id}.log")))
     }
 
@@ -785,7 +806,13 @@ impl App {
             return;
         }
         let _ = std::fs::remove_file(&probe);
-        if let Err(err) = save_config(&base, &Config { log_dir: text.clone() }) {
+        if let Err(err) = save_config(
+            &base,
+            &Config {
+                log_dir: text.clone(),
+                persist_logs: self.persist_logs,
+            },
+        ) {
             self.notify(&format!("保存日志路径配置失败：{err}"), true);
             return;
         }
@@ -793,9 +820,13 @@ impl App {
         self.log_dir_text = text;
         let target_dir = self.logs_dir_path();
         for (id, log) in &mut self.logs {
-            let file = target_dir
-                .as_ref()
-                .map(|dir| dir.join(format!("{id}.log")));
+            let file = if self.persist_logs {
+                target_dir
+                    .as_ref()
+                    .map(|dir| dir.join(format!("{id}.log")))
+            } else {
+                None
+            };
             log.set_file(file);
         }
         self.dirty = true;
@@ -806,6 +837,70 @@ impl App {
             ),
             false,
         );
+    }
+
+    /// 切换日志落盘开关：写入 `config.json`（`persistLogs`）、给所有日志缓冲绑定或解绑文件。
+    /// 关闭后日志仍正常进内存缓冲（界面实时刷新不受影响），只是不写磁盘。
+    fn set_persist_logs(&mut self, enabled: bool) {
+        if self.persist_logs == enabled {
+            return;
+        }
+        let base = self.data_base();
+        if let Err(err) = save_config(
+            &base,
+            &Config {
+                log_dir: self.log_dir.clone(),
+                persist_logs: enabled,
+            },
+        ) {
+            self.notify(&format!("保存日志落盘配置失败：{err}"), true);
+            self.dirty = true;
+            return;
+        }
+        self.persist_logs = enabled;
+        let target_dir = self.logs_dir_path();
+        for (id, log) in &mut self.logs {
+            let file = if enabled {
+                target_dir
+                    .as_ref()
+                    .map(|dir| dir.join(format!("{id}.log")))
+            } else {
+                None
+            };
+            log.set_file(file);
+        }
+        self.dirty = true;
+        self.notify(
+            if enabled {
+                "日志落盘已开启：后续日志写入日志目录（关闭期间产生的日志不会补写）"
+            } else {
+                "日志落盘已关闭：日志仅保留内存（每项目最近 2000 行），不写磁盘；退出后与接管进程无法回看"
+            },
+            false,
+        );
+    }
+
+    /// 加载最近 100 条 MCP 调用审计（进入审计 Tab / 点刷新时调用）。
+    fn reload_audit(&mut self) {
+        let base = self.data_base();
+        self.audit_entries = audit::read_recent(&base, 100, None);
+        self.dirty = true;
+    }
+
+    /// 在编辑器中打开 MCP 审计文件（`mcp-audit.jsonl`）。
+    fn open_audit_file(&mut self) {
+        let path = audit::audit_path(&self.data_base());
+        if !path.exists() {
+            self.notify("还没有 MCP 调用审计文件（尚无 tools/call 记录）", false);
+            return;
+        }
+        let params = json!({
+            "file": { "path": path.display().to_string(), "remote": Value::Null },
+            "view": "text"
+        });
+        if let Err(err) = self.out.notify("winc/openFile", &params) {
+            eprintln!("javamgr: open audit file failed: {err}");
+        }
     }
 
     /// 启动时按运行记录重识别：先前会话（插件或 MCP）启动且仍存活的 java 进程接管显示。
@@ -2360,6 +2455,12 @@ impl App {
                 }
             },
             "open-log" => self.open_log_file(target),
+            "log-settings-toggle" => {
+                self.log_settings_open = !self.log_settings_open;
+                self.dirty = true;
+            }
+            "audit-refresh" => self.reload_audit(),
+            "audit-open" => self.open_audit_file(),
             "log-dir-save" => self.apply_log_dir(),
             "log-dir-reset" => {
                 self.log_dir_text = "logs".to_owned();
@@ -2423,15 +2524,20 @@ impl App {
             self.dirty = true;
             return;
         }
+        if id == "log-persist" {
+            self.set_persist_logs(params["value"].as_bool().unwrap_or(false));
+            return;
+        }
         if id == "main-tabs" {
             self.active_tab = match tab_index(&params["value"]) {
                 page::TAB_DB => page::TAB_DB,
+                page::TAB_AUDIT => page::TAB_AUDIT,
                 _ => page::TAB_JAVA,
             };
-            if self.active_tab == page::TAB_DB {
-                self.reload_databases();
-            } else {
-                self.dirty = true;
+            match self.active_tab {
+                page::TAB_DB => self.reload_databases(),
+                page::TAB_AUDIT => self.reload_audit(),
+                _ => self.dirty = true,
             }
             return;
         }
@@ -2708,13 +2814,14 @@ impl App {
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| "未命名".into());
         let id = new_id();
-        let dir = self.logs_dir_path();
-        if let Some(dir) = dir {
-            self.logs.insert(
-                id.clone(),
-                logbuf::LogBuffer::new(2000, Some(dir.join(format!("{id}.log")))),
-            );
-        }
+        let file = if self.persist_logs {
+            self.logs_dir_path()
+                .map(|dir| dir.join(format!("{id}.log")))
+        } else {
+            None
+        };
+        self.logs
+            .insert(id.clone(), logbuf::LogBuffer::new(2000, file));
         self.projects.push(Project {
             id: id.clone(),
             name,
@@ -3183,8 +3290,7 @@ impl App {
         let file = if source == "test" {
             self.test_log_path(id)
         } else {
-            self.logs_dir_path()
-                .map(|dir| dir.join(format!("{id}.log")))
+            self.runtime_log_file(id)
         };
         let needle = keyword.to_lowercase();
         let mut result = LogRead {
@@ -3255,6 +3361,13 @@ impl App {
 
     /// 打开项目的日志文件（在编辑器中查看全文）。
     fn open_log_file(&mut self, id: &str) {
+        if !self.persist_logs {
+            self.notify(
+                "已关闭日志落盘（可在顶部「日志设置」开启或勾选「保存日志文件到磁盘」），没有可打开的日志文件",
+                false,
+            );
+            return;
+        }
         let dir = match self.logs_dir_path() {
             Some(dir) => dir,
             None => {
@@ -3404,12 +3517,28 @@ fn new_id() -> String {
     format!("{nanos:08x}{seq:04x}")
 }
 
-/// 数据目录下的配置（`config.json`）：日志目录等。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+/// 数据目录下的配置（`config.json`）：日志目录与是否落盘等。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Config {
     /// 日志目录：缺省 `logs`（相对数据目录），可填绝对路径或 `~/...`。
     #[serde(default)]
     log_dir: String,
+    /// 是否把日志落盘（缺省 `true`；旧配置无此字段按 `true` 兼容）。
+    #[serde(default = "default_true")]
+    persist_logs: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            log_dir: String::new(),
+            persist_logs: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 读配置：文件缺失或损坏时用默认值（日志目录 `logs`）。
@@ -3462,13 +3591,11 @@ fn tab_index(value: &Value) -> usize {
     match value {
         Value::Number(n) => n.as_u64().unwrap_or(0) as usize,
         Value::Array(items) => items.first().map(tab_index).unwrap_or(0),
-        Value::String(text) => {
-            if text == "数据库配置" || text == "1" {
-                page::TAB_DB
-            } else {
-                page::TAB_JAVA
-            }
-        }
+        Value::String(text) => match text.as_str() {
+            "数据库配置" | "1" => page::TAB_DB,
+            "MCP 审计" | "2" => page::TAB_AUDIT,
+            _ => page::TAB_JAVA,
+        },
         _ => 0,
     }
 }
@@ -4262,11 +4389,24 @@ mod tests {
         app.logs.insert("p1".into(), logbuf::LogBuffer::new(2000, None));
 
         let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
-        assert!(tree.contains("\"id\":\"log-dir\""), "顶部有日志路径输入框");
-        assert!(tree.contains("保存路径") && tree.contains("恢复默认 logs"));
+        assert!(tree.contains("\"id\":\"log-settings-toggle\""), "工具栏有「日志设置」按钮");
+        assert!(tree.contains("日志设置"));
+        assert!(
+            !tree.contains("\"id\":\"log-dir\"") && !tree.contains("\"id\":\"log-persist\""),
+            "日志设置默认收起：日志目录与落盘开关不常驻主操作区"
+        );
+        assert!(tree.contains("日志落盘："), "页底说明当前落盘状态与目录");
         assert!(tree.contains("默认 logs"), "提示当前使用默认 logs 目录");
         assert!(!tree.contains("open-editor"), "已去掉放大到编辑区按钮");
-        assert!(tree.contains("日志提示") == false && tree.contains("日志完整文件在"));
+
+        // 点开「日志设置」后展开落盘开关与日志目录。
+        app.handle_click("log-settings-toggle");
+        assert!(app.log_settings_open);
+        let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
+        assert!(tree.contains("\"id\":\"log-dir\""), "展开后有日志目录输入框");
+        assert!(tree.contains("\"id\":\"log-persist\""), "展开后有落盘开关");
+        assert!(tree.contains("保存路径") && tree.contains("恢复默认 logs"));
+        assert!(tree.contains("收起日志设置"));
 
         let custom = std::env::temp_dir().join(format!("winc-logs-{}", new_id()));
         let text_path = custom.display().to_string();
@@ -4311,6 +4451,148 @@ mod tests {
         assert_eq!(resolve_log_dir(&base, ""), base.join("logs"));
         assert_eq!(resolve_log_dir(&base, "mylogs"), base.join("mylogs"));
         assert_eq!(resolve_log_dir(&base, "/tmp/xlogs"), PathBuf::from("/tmp/xlogs"));
+    }
+
+    /// 日志落盘开关：关闭后不写运行日志 / 测试日志、页面提示仅内存且「打开日志文件」置灰；
+    /// 重新开启后恢复落盘；配置 persist_logs 写入 config.json 并被新 App 读回。
+    #[test]
+    fn persist_logs_toggle_blocks_disk_and_updates_ui() {
+        let mut app = test_app();
+        app.projects.push(Project {
+            id: "p1".into(),
+            name: "jar-a".into(),
+            jar: PathBuf::from("/tmp/a.jar"),
+            jdk: String::new(),
+            jvm_args: String::new(),
+            build_args: String::new(),
+            program_args: String::new(),
+        });
+        app.logs.insert("p1".into(), logbuf::LogBuffer::new(2000, None));
+        app.persist_logs = true;
+        app.handle_click("log-settings-toggle");
+        assert!(app.log_settings_open);
+
+        // 关闭落盘：配置写入 config.json，落盘路径全部失效。
+        app.handle_change(&json!({ "id": "log-persist", "value": false }));
+        assert!(!app.persist_logs);
+        let config = std::fs::read_to_string(app.data_base().join("config.json")).unwrap();
+        assert!(config.contains("\"persist_logs\": false"), "{config}");
+        assert!(app.runtime_log_file("p1").is_none(), "关闭后无运行日志文件路径");
+        assert!(app.test_log_path("p1").is_none(), "关闭后无测试日志文件路径");
+
+        // 仍进内存缓冲、read_logs 回退内存，但不写磁盘。
+        app.logs.get_mut("p1").unwrap().push("memory-only line".into());
+        let file = app.data_base().join("logs/p1.log");
+        assert!(!file.exists(), "关闭落盘后不创建日志文件");
+        let read = app.read_log_advanced("p1", "runtime", None, "", 10, None);
+        assert!(read.missing, "文件缺失标记");
+        assert!(read.lines.iter().any(|l| l.contains("memory-only line")), "回退内存缓冲: {read:?}");
+
+        // 界面：页底提示仅内存，日志区「打开日志文件」与日志目录按钮置灰。
+        app.log_open.insert("p1".into());
+        let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
+        assert!(tree.contains("日志仅保留内存"), "页底提示仅内存");
+        assert!(!tree.contains("日志落盘："), "不再显示落盘说明");
+        assert!(
+            tree.contains(
+                "\"disabled\":true,\"id\":\"open-log:p1\",\"primary\":false,\"text\":\"打开日志文件\""
+            ),
+            "关闭落盘后「打开日志文件」置灰: {tree}"
+        );
+        assert!(
+            tree.contains(
+                "\"disabled\":true,\"id\":\"log-dir-save\",\"primary\":false,\"text\":\"保存路径\""
+            ),
+            "关闭落盘后日志目录按钮置灰"
+        );
+
+        // 关闭期间点「打开日志文件」只提示、不打开文件。
+        app.handle_click("open-log:p1");
+
+        // 重新开启：恢复文件绑定与落盘，并写回配置。
+        app.handle_change(&json!({ "id": "log-persist", "value": true }));
+        assert!(app.persist_logs);
+        let config = std::fs::read_to_string(app.data_base().join("config.json")).unwrap();
+        assert!(config.contains("\"persist_logs\": true"), "{config}");
+        assert_eq!(app.runtime_log_file("p1"), Some(app.data_base().join("logs/p1.log")));
+        app.logs.get_mut("p1").unwrap().push("after enable line".into());
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert!(content.contains("after enable line"), "重新开启后恢复落盘: {content}");
+
+        // 配置可被重新加载（默认值与显式关闭）。
+        assert!(load_config(&app.data_base()).persist_logs);
+        let loaded = load_config(&app.data_base());
+        assert_eq!(loaded.log_dir, "logs");
+        let dir = app.data_base().join("cfgtest");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{ "log_dir": "mylogs", "persist_logs": false }"#,
+        )
+        .unwrap();
+        let off = load_config(&dir);
+        assert_eq!(off.log_dir, "mylogs");
+        assert!(!off.persist_logs);
+        std::fs::write(dir.join("config.json"), r#"{ "log_dir": "mylogs" }"#).unwrap();
+        assert!(load_config(&dir).persist_logs, "旧配置无 persist_logs 字段按 true 兼容");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCP 审计 Tab：切到 Tab 2 读取最近调用记录（时间/客户端/工具/成败/耗时/摘要），
+    /// 刷新按钮可加载新记录，字符串 Tab 名也能解析。
+    #[test]
+    fn audit_tab_lists_recent_calls() {
+        let mut app = test_app();
+        let base = app.data_base();
+        crate::audit::record(
+            &base,
+            "claude-code/2.1",
+            "list_projects",
+            &json!({}),
+            &Ok(json!({ "projects": [] })),
+            3,
+        );
+        crate::audit::record(
+            &base,
+            "claude-code/2.1",
+            "db_query",
+            &json!({ "database": "prod", "sql": "SELECT 1", "password": "secret" }),
+            &Err("连接超时".into()),
+            42,
+        );
+
+        assert_eq!(tab_index(&json!("MCP 审计")), page::TAB_AUDIT);
+        app.handle_change(&json!({ "id": "main-tabs", "property": "selected", "value": 2 }));
+        assert_eq!(app.active_tab, page::TAB_AUDIT);
+        assert_eq!(app.audit_entries.len(), 2, "进入审计 Tab 自动加载最近记录");
+
+        let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
+        assert!(tree.contains("MCP 调用审计"));
+        assert!(tree.contains("\"id\":\"tab-audit\""));
+        assert!(tree.contains("\"titles\":[\"Java 管理\",\"数据库配置\",\"MCP 审计\"]"));
+        assert!(tree.contains("claude-code/2.1"));
+        assert!(tree.contains("list_projects") && tree.contains("db_query"));
+        assert!(tree.contains("连接超时"), "失败条目显示错误摘要");
+        assert!(!tree.contains("secret"), "参数中的密码脱敏，不出现在页面");
+        assert!(tree.contains("***"), "脱敏值展示为 ***");
+        assert!(tree.contains("成功") && tree.contains("失败"));
+
+        // 新增调用后点「刷新记录」可看到新条目。
+        crate::audit::record(
+            &base,
+            "other-agent/0.1",
+            "health_check",
+            &json!({ "project": "p1" }),
+            &Ok(json!({ "healthy": true })),
+            7,
+        );
+        app.handle_click("audit-refresh");
+        assert_eq!(app.audit_entries.len(), 3);
+        let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
+        assert!(tree.contains("other-agent/0.1") && tree.contains("health_check"));
+
+        // 审计文件存在时可请求编辑器打开（不报错）。
+        app.handle_click("audit-open");
     }
 
     /// 复制名称按钮：点击后项目名进入系统剪贴板（macOS 经 pbcopy/pbpaste 真实回读；

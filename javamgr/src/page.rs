@@ -6,14 +6,15 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::db::{Database, DbForm, QueryOutcome, ScriptResult};
+use crate::db::{Database, DbForm, QueryOutcome, ScriptResult, is_es_kind, is_redis_kind};
 use crate::logbuf::Level;
 use crate::store::Project;
 use crate::App;
 
-/// 页面主 Tab 下标：Java 管理 / 数据库配置。
+/// 页面主 Tab 下标：Java 管理 / 数据库配置 / MCP 审计。
 pub const TAB_JAVA: usize = 0;
 pub const TAB_DB: usize = 1;
+pub const TAB_AUDIT: usize = 2;
 
 /// 普通日志外框固定高度（逻辑像素）与框内固定折行线数。
 /// 外框比原先的 260px 加高（同时更靠下展开）；线数取 26 使内容总高（26×17+52=494）始终超过 420，
@@ -292,6 +293,16 @@ pub fn panel_nodes(app: &App, page_id: &str) -> Vec<Value> {
             "value": all
         }));
     }
+    tools.push(toggle_button(
+        "log-settings-toggle",
+        if app.log_settings_open {
+            "收起日志设置"
+        } else {
+            "日志设置"
+        },
+        false,
+        false,
+    ));
     java_tab.push(row(tools));
     // 项目卡片模糊搜索：按名称 / PID / 端口过滤；输入后点「查询」或按回车执行，
     // 「清空搜索」同时清空输入与过滤条件恢复全部卡片。
@@ -311,19 +322,35 @@ pub fn panel_nodes(app: &App, page_id: &str) -> Vec<Value> {
             app.proj_query.trim().is_empty() && app.proj_applied.trim().is_empty(),
         ),
     ]));
-    // 日志路径配置（默认 logs，相对数据目录；也可填绝对路径或 ~/...）。
-    java_tab.push(row(vec![
-        json!({ "type": "text", "text": "日志路径", "muted": true }),
-        json!({
-            "type": "input",
-            "id": "log-dir",
-            "value": &app.log_dir_text,
-            "placeholder": "logs（默认，相对数据目录；也可填绝对路径）",
-            "grow": true
-        }),
-        button("log-dir-save", "保存路径", false),
-        button("log-dir-reset", "恢复默认 logs", false),
-    ]));
+    // 「日志设置」卡片：默认收起，点工具栏「日志设置」展开；含落盘开关与日志目录。
+    if app.log_settings_open {
+        let dir_disabled = !app.persist_logs;
+        java_tab.push(json!({
+            "type": "box",
+            "style": "card",
+            "children": [
+                json!({
+                    "type": "checkbox",
+                    "id": "log-persist",
+                    "label": "保存日志文件到磁盘",
+                    "value": app.persist_logs
+                }),
+                row(vec![
+                    json!({ "type": "text", "text": "日志目录", "muted": true }),
+                    json!({
+                        "type": "input",
+                        "id": "log-dir",
+                        "value": &app.log_dir_text,
+                        "placeholder": "logs（默认，相对数据目录；也可填绝对路径）",
+                        "grow": true
+                    }),
+                    toggle_button("log-dir-save", "保存路径", false, dir_disabled),
+                    toggle_button("log-dir-reset", "恢复默认 logs", false, dir_disabled),
+                ]),
+                muted("实时日志来自进程 stdout/stderr 管道；落盘用于进程退出后回看、接管进程、测试日志与 read_logs 扫描。关闭后日志只保留内存（每项目最近 2000 行）。"),
+            ]
+        }));
+    }
     java_tab.push(json!({ "type": "separator" }));
 
     if app.projects.is_empty() {
@@ -359,20 +386,28 @@ pub fn panel_nodes(app: &App, page_id: &str) -> Vec<Value> {
         }
     }
     java_tab.push(json!({ "type": "separator" }));
-    java_tab.push(muted(&format!(
-        "日志完整文件在 {} 下（可在顶部「日志路径」修改，默认数据目录 logs/），可在日志区点「打开日志文件」查看全文。日志展示框高度固定（{LOG_BOX_HEIGHT}px），点「放大」进入模态视图。",
-        app.log_dir_label()
-    )));
+    java_tab.push(muted(&if app.persist_logs {
+        format!(
+            "日志落盘：{}（本次运行全量，10 MiB 轮转保留 2 份；可在顶部「日志设置」修改）。可在日志区点「打开日志文件」查看全文。日志展示框高度固定（{LOG_BOX_HEIGHT}px），点「放大」进入模态视图。",
+            app.log_dir_label()
+        )
+    } else {
+        format!(
+            "日志仅保留内存（每项目最近 2000 行，不落盘）：进程退出 / 重开面板后无法回看，接管进程无历史日志，「打开日志文件」不可用；可在顶部「日志设置」重新开启落盘。日志展示框高度固定（{LOG_BOX_HEIGHT}px），点「放大」进入模态视图。"
+        )
+    }));
 
     let db_tab = db_tab_nodes(app);
+    let audit_tab = audit_tab_nodes(app);
     vec![json!({
         "type": "tabs",
         "id": "main-tabs",
-        "titles": ["Java 管理", "数据库配置"],
+        "titles": ["Java 管理", "数据库配置", "MCP 审计"],
         "selected": app.active_tab,
         "children": [
             { "type": "box", "id": "tab-java", "children": java_tab },
-            { "type": "box", "id": "tab-db", "children": db_tab }
+            { "type": "box", "id": "tab-db", "children": db_tab },
+            { "type": "box", "id": "tab-audit", "children": audit_tab }
         ]
     })]
 }
@@ -541,7 +576,12 @@ fn log_controls(app: &App, id: &str, modal: bool) -> Vec<Value> {
             modal,
             false,
         ),
-        button(&format!("open-log:{id}"), "打开日志文件", false),
+        toggle_button(
+            &format!("open-log:{id}"),
+            "打开日志文件",
+            false,
+            !app.persist_logs,
+        ),
     ];
     let status = if paused {
         json!({ "type": "text", "text": "⏸ 已停止日志实时刷新（进程日志仍在后台记录）", "fg": "ansi:yellow" })
@@ -1209,6 +1249,99 @@ fn script_item_nodes(item: &ScriptResult) -> Vec<Value> {
     ]
 }
 
+/// 「数据库名」字段按引擎切换文案：SQL 引擎填库名，Redis 填库号，ES 填默认索引。
+fn db_database_field(form: &DbForm) -> Value {
+    let (label, placeholder) = if is_redis_kind(&form.kind) {
+        ("库号（0–15，可留空）", "如 0 或 2（Redis SELECT 库号）")
+    } else if is_es_kind(&form.kind) {
+        ("默认索引（可留空）", "如 logs-* 或 app-logs（es_search 未传 index 时使用）")
+    } else {
+        ("数据库名", "库名（可留空）")
+    };
+    json!({
+        "type": "input",
+        "id": "dbf-database",
+        "label": label,
+        "value": form.database,
+        "placeholder": placeholder
+    })
+}
+
+/// 「MCP 审计」Tab：展示最近 100 条 `tools/call` 记录（时间、客户端、工具、成败、耗时与参数/错误摘要）。
+/// 进入 Tab 或点「刷新记录」时读取 `<数据目录>/mcp-audit.jsonl`。
+fn audit_tab_nodes(app: &App) -> Vec<Value> {
+    let path = crate::audit::audit_path(&app.data_base());
+    let mut nodes = vec![
+        json!({ "type": "heading", "text": "MCP 调用审计" }),
+        muted("Agent 通过内嵌 MCP（--mcp）调用 tools/call 时自动记录：时间（UTC）、客户端、工具、结果、耗时与参数/错误摘要。敏感参数（密码 / token 等）已脱敏为 ***。文件位于 <数据目录>/mcp-audit.jsonl（超过 5 MiB 轮转为 mcp-audit.1.jsonl），MCP 工具 get_audit_log 也可读取。"),
+        row(vec![
+            button("audit-refresh", "刷新记录", true),
+            button("audit-open", "打开审计文件", false),
+        ]),
+        muted(&format!(
+            "审计文件：{}  ·  当前展示最近 {} 条（最新在上）",
+            path.display(),
+            app.audit_entries.len()
+        )),
+    ];
+    if app.audit_entries.is_empty() {
+        nodes.push(muted(
+            "暂无 MCP 调用记录：尚未有 Agent 通过内嵌 MCP 调用工具，或审计文件尚未生成。",
+        ));
+        return nodes;
+    }
+    let head: Vec<String> = ["时间(UTC)", "客户端", "工具", "结果", "耗时", "参数 / 错误摘要"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let body: Vec<Vec<String>> = app
+        .audit_entries
+        .iter()
+        .rev()
+        .map(|entry| {
+            let ts = entry["ts"].as_u64().unwrap_or(0);
+            let client = entry["client"].as_str().unwrap_or("unknown");
+            let tool = entry["tool"].as_str().unwrap_or("");
+            let ok = entry["ok"].as_bool().unwrap_or(false);
+            let ms = entry["durationMs"].as_u64().unwrap_or(0);
+            let detail = entry
+                .get("error")
+                .and_then(Value::as_str)
+                .map(|err| format!("错误：{err}"))
+                .unwrap_or_else(|| {
+                    entry
+                        .get("args")
+                        .map(|args| compact_json(args))
+                        .unwrap_or_default()
+                });
+            vec![
+                crate::logbuf::line_time(ts),
+                shorten(client, 40),
+                tool.to_owned(),
+                if ok { "✓ 成功" } else { "✗ 失败" }.to_owned(),
+                format!("{ms} ms"),
+                shorten(&detail, 160),
+            ]
+        })
+        .collect();
+    nodes.push(json!({ "type": "table", "head": head, "body": body }));
+    nodes
+}
+
+/// 紧凑 JSON 文本。
+fn compact_json(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+/// 按字符数截断并加省略号。
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{head}…")
+}
+
 /// 手动新增 / 修改数据库配置页面（表单值由 `winc/input` 维护在 `DbForm` 中）。
 fn db_form_nodes(app: &App, form: &DbForm) -> Vec<Value> {
     let title = if form.editing_id.is_some() {
@@ -1248,7 +1381,7 @@ fn db_form_nodes(app: &App, form: &DbForm) -> Vec<Value> {
                 "primary": false
             }),
         ]),
-        json!({ "type": "input", "id": "dbf-database", "label": "数据库名", "value": form.database, "placeholder": "库名（可留空）" }),
+        db_database_field(form),
         json!({
             "type": "checkbox",
             "id": "dbf-ssh",

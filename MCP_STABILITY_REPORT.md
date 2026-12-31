@@ -7,10 +7,11 @@
 >   `redis_command` / `redis_eval` / `es_search` / `es_request`）；`initialize` 的 `serverInfo.version`
 >   同步为 `0.3.0`（`plugin.json` 同版本）。下方 0.2.0 明细保留为历史基线。
 > - 0.3.0 回归结果：`scripts/mcp_stability.py` 20 个套件 **259 场景全部 PASS**（release 二进制
->   `javamgr/target/release/winc-javamgr`）；`cargo test` **97 passed**；另由端到端脚本验证
+>   `javamgr/target/release/winc-javamgr`）；`cargo test` **99 passed**；另由端到端脚本验证
 >   Redis / Elasticsearch（本地假 RESP2 / HTTP 服务端：AUTH+SELECT、Basic 认证、检索请求体、
 >   服务端错误透出、非法参数拒绝）与审计日志（条数、按工具过滤、密码替换为 `***`、客户端标识）
 >   全部通过。
+> - 面板（A 方案，不改 MCP 协议）：工具栏「日志设置」折叠卡片（「保存日志文件到磁盘」开关写入 `config.json` 的 `persistLogs`，关闭后不落盘、打开日志置灰；日志目录输入与保存/恢复按钮同卡片内）；新增第三个 Tab「MCP 审计」（表格展示最近 100 条调用记录，带刷新 / 打开审计文件）。`cargo test` 已覆盖（99 passed）。
 > - 脚本更新：①「不支持的引擎」期望文案改为 `（可选 mysql / postgres / doris / redis / es）`；
 >   ② `tools/list` 期望清单扩到 33 个；③ Linux 上为子进程补齐 `XDG_DATA_HOME` 指向夹具目录
 >   （原夹具按 macOS `Library/Application Support` 写入，Linux 上 `db_list` / `db_add` /
