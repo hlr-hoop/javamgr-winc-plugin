@@ -1,0 +1,12 @@
+# Rust build artifacts
+javamgr/target/
+manifest-check/target/
+**/*.rs.bk
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Local workspace metadata / logs
+.workbuddy/
+.DS_Store
