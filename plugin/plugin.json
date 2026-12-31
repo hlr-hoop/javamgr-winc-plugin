@@ -5,7 +5,7 @@
   "id": "javamgr",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "winc": ">=0.3.1000",
   "permissions": ["process"],
   "main": {

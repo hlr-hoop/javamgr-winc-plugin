@@ -1,5 +1,21 @@
 # javamgr MCP 工具稳定性测试报告
 
+> **0.3.0 增补（2027-01-01，Linux x86_64 回归）**
+>
+> - 工具数 19 → 33（新增 14 个：`wait_project` / `health_check` / `get_test_report` / `get_audit_log` /
+>   `jvm_info` / `thread_dump` / `heap_histo` / `diagnose` / `list_java_processes` / `db_version` /
+>   `redis_command` / `redis_eval` / `es_search` / `es_request`）；`initialize` 的 `serverInfo.version`
+>   同步为 `0.3.0`（`plugin.json` 同版本）。下方 0.2.0 明细保留为历史基线。
+> - 0.3.0 回归结果：`scripts/mcp_stability.py` 20 个套件 **259 场景全部 PASS**（release 二进制
+>   `javamgr/target/release/winc-javamgr`）；`cargo test` **97 passed**；另由端到端脚本验证
+>   Redis / Elasticsearch（本地假 RESP2 / HTTP 服务端：AUTH+SELECT、Basic 认证、检索请求体、
+>   服务端错误透出、非法参数拒绝）与审计日志（条数、按工具过滤、密码替换为 `***`、客户端标识）
+>   全部通过。
+> - 脚本更新：①「不支持的引擎」期望文案改为 `（可选 mysql / postgres / doris / redis / es）`；
+>   ② `tools/list` 期望清单扩到 33 个；③ Linux 上为子进程补齐 `XDG_DATA_HOME` 指向夹具目录
+>   （原夹具按 macOS `Library/Application Support` 写入，Linux 上 `db_list` / `db_add` /
+>   `db_query` / `db_test` / `db_remove` 的夹具数据读不到，导致误报 FAIL）。
+
 - 测试时间：2026-12-31 18:2x 初测 / 18:4x 修复后复测 / 19:0x 新增 build_project（本机 macOS，x86_64 运行环境）
 - 被测二进制：`plugin/bin/macos/javamgr`，sha256 `cc56532201a11a43da44e2d5fc983467e3b56a0f26bfbba734038069fc66425c`（与安装目录副本一致）
 - 测试脚本：`scripts/mcp_stability.py`（每个套件使用独立 HOME 与数据目录，经 stdin/stdout 行分隔 JSON-RPC 直连 `javamgr --mcp`）

@@ -873,8 +873,11 @@ pub fn selected_projects(app: &App) -> Vec<String> {
 /// - 类型筛选为 `全部` / `mysql` / `postgres`。
 pub fn db_matches(db: &Database, query: &str, kind_filter: &str) -> bool {
     let kind_ok = match kind_filter {
-        "mysql" => !db.is_postgres(),
+        "mysql" => !db.is_postgres() && !db.is_doris() && !db.is_redis() && !db.is_es(),
         "postgres" => db.is_postgres(),
+        "doris" => db.is_doris(),
+        "redis" => db.is_redis(),
+        "es" => db.is_es(),
         _ => true,
     };
     if !kind_ok {
@@ -931,7 +934,7 @@ fn db_tab_nodes(app: &App) -> Vec<Value> {
             json!({
                 "type": "select",
                 "id": "db-kind-filter",
-                "options": ["全部", "mysql", "postgres"],
+                "options": ["全部", "mysql", "postgres", "doris", "redis", "es"],
                 "value": [app.db_kind_filter.clone()]
             }),
             button("db-search-btn", "查询", true),
@@ -972,7 +975,7 @@ fn db_tab_nodes(app: &App) -> Vec<Value> {
 /// 单个数据库配置卡片（无 Java 字段；密码不明文展示）。
 fn db_card_nodes(app: &App, db: &Database) -> Value {
     let selected = app.db_selected.as_deref() == Some(db.id.as_str());
-    let engine = if db.is_postgres() { "PostgreSQL" } else { "MySQL" };
+    let engine = db.kind_label();
     let info = format!(
         "{}:{}  ·  库：{}  ·  用户：{}  ·  密码：{}",
         db.host,
@@ -985,7 +988,13 @@ fn db_card_nodes(app: &App, db: &Database) -> Value {
         json!({
             "type": "text",
             "spans": [
-                { "text": format!("[{engine}] "), "fg": if db.is_postgres() { "ansi:blue" } else { "ansi:green" } },
+                { "text": format!("[{engine}] "), "fg": match db.kind_label() {
+                    "PostgreSQL" => "ansi:blue",
+                    "Doris" => "ansi:yellow",
+                    "Redis" => "ansi:red",
+                    "Elasticsearch" => "ansi:cyan",
+                    _ => "ansi:green",
+                } },
                 { "text": &db.name, "bold": true }
             ]
         }),
@@ -1083,13 +1092,30 @@ fn db_test_nodes(app: &App, key: &str) -> Vec<Value> {
     nodes
 }
 
-/// 选中数据库配置后展开的查询区（支持任意命令与多语句脚本）。
+/// 选中数据库配置后展开的查询区（SQL 引擎支持任意命令与多语句脚本；
+/// Redis / Elasticsearch 不走 SQL 通道，提示改用对应 MCP 工具）。
 fn db_query_section(app: &App, db: &Database) -> Vec<Value> {
+    let (placeholder, hint) = if db.is_redis() {
+        (
+            "面板查询区仅支持 SQL 引擎；Redis 请用 MCP 工具 redis_command / redis_eval",
+            "Redis 配置：请在 MCP 侧调用 redis_command（单条命令，如 GET user:1）、redis_eval（Lua 脚本）或 db_version（版本）；破坏性命令需 confirm=true。",
+        )
+    } else if db.is_es() {
+        (
+            "面板查询区仅支持 SQL 引擎；Elasticsearch 请用 MCP 工具 es_search / es_request",
+            "Elasticsearch 配置：请在 MCP 侧调用 es_search（检索）、es_request（任意路径，如 /_cat/indices?format=json）或 db_version（版本/集群信息）。",
+        )
+    } else {
+        (
+            "支持任意 SQL / 数据库命令 / 多语句脚本（多条语句以分号分隔）",
+            "",
+        )
+    };
     let mut nodes = vec![
         json!({ "type": "separator" }),
         json!({
             "type": "text",
-            "text": format!("数据库查询 · {}", db.name),
+            "text": format!("数据库查询 · {}（{}）", db.name, db.kind_label()),
             "bold": true
         }),
         json!({
@@ -1097,13 +1123,16 @@ fn db_query_section(app: &App, db: &Database) -> Vec<Value> {
             "id": "sql-input",
             "value": &app.sql_text,
             "multiline": true,
-            "placeholder": "支持任意 SQL / 数据库命令 / 多语句脚本（多条语句以分号分隔）"
+            "placeholder": placeholder
         }),
         row(vec![
             button("db-run", "执行 SQL / 脚本", true),
             button("db-close-query", "收起查询", false),
         ]),
     ];
+    if !hint.is_empty() {
+        nodes.push(muted(hint));
+    }
     match &app.db_result {
         Some(Ok(outcome)) => nodes.extend(db_outcome_nodes(outcome)),
         Some(Err(err)) => {
@@ -1195,15 +1224,15 @@ fn db_form_nodes(app: &App, form: &DbForm) -> Vec<Value> {
             "type": "select",
             "id": "dbf-kind",
             "label": "数据库引擎",
-            "options": ["mysql", "postgres"],
+            "options": ["mysql", "postgres", "doris", "redis", "es"],
             "value": [form.kind.clone()]
         }),
         row(vec![
             json!({ "type": "input", "id": "dbf-host", "label": "数据库主机 *", "value": form.host, "placeholder": "127.0.0.1", "grow": true }),
-            json!({ "type": "input", "id": "dbf-port", "label": "端口", "value": form.port, "placeholder": "3306 / 5432" }),
+            json!({ "type": "input", "id": "dbf-port", "label": "端口", "value": form.port, "placeholder": "3306 / 5432 / 9030 / 6379 / 9200" }),
         ]),
         row(vec![
-            json!({ "type": "input", "id": "dbf-user", "label": "用户名 *", "value": form.user, "grow": true }),
+            json!({ "type": "input", "id": "dbf-user", "label": "用户名（Redis / ES 可留空）", "value": form.user, "grow": true }),
             json!({
                 "type": "input",
                 "id": if form.password_visible { "dbf-password-visible" } else { "dbf-password" },

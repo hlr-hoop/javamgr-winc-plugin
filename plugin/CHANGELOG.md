@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- **日志拦截管线重写（参考 openidea）**：新增 `javamgr/src/logpipe.rs` —— stdout/stderr 独立读取线程（16 KiB 块）→ 有界队列（64 块 ≈1 MiB，写满对读取端形成背压，日志洪峰不撑爆内存）→ 单泵线程按行切分并逐行解码（UTF-8 优先、GBK 回退，跨块半个汉字拼完整）→ 写入日志缓冲并落盘；单行超 64 KiB 截断并附标记；进程退出先排空管线（最多 500 ms）再发 `Exited`，不再丢退出前的尾部输出；删除旧的逐行 `pipe_lines`
+- **日志读取改为流式 + 游标**：`read_logs` 重写为逐行扫描（`BufReader`），不再整文件读入 10 MiB 级字符串；新增 `source: runtime|test` 与 `sinceSeq` 游标（返回 `totalLines` / `nextSeq` / `missing`），支持增量拉取与测试日志独立读取；文件缺失时运行日志回退内存缓冲、测试日志附提示
+- **MCP 调用审计**：每次 `tools/call` 结束写一行 `<数据目录>/mcp-audit.jsonl`（时间、客户端 `clientInfo.name/version`、工具名、脱敏参数、成败、耗时、错误）；键名含 `pass`/`secret`/`token` 的值替换为 `***`、代理串密码打码、超长文本留头尾；超过 5 MiB 轮转为 `mcp-audit.1.jsonl`；新增 `get_audit_log` 查询（`limit` 默认 50 最大 500，`tool` 过滤）
+- **多引擎支持（5 种）**：`mysql` / `postgres` / `doris` / `redis` / `es`（Elasticsearch）——默认端口 3306/5432/9030/6379/9200，接受 pg/pgsql/apache-doris/dorisdb/elasticsearch 别名；数据库 Tab 类型筛选（全部 / mysql / postgres / doris / redis / es）与表单引擎选项同步扩展；Redis/ES 允许用户名留空（Redis ACL、ES 匿名/Basic）；统一 `db::open_target` 让 Redis / ES 与 SQL 库共享 SSH 隧道、SOCKS5 / HTTP 普通代理（复用已开隧道）
+- **Redis 工具**：手写 RESP2 客户端（`redis.rs`，零新增依赖，AUTH 单参/ACL、SELECT 数字库号、10 s 连接 / 30 s 读写超时）——新增 `redis_command`（`command` 命令行或 `args` 数组；FLUSHALL/FLUSHDB/SHUTDOWN/DEBUG/SLAVEOF/REPLICAOF/SWAPDB/MONITOR/MIGRATE/RESET、CONFIG SET/RESETSTAT/REWRITE、SCRIPT FLUSH、CLIENT KILL、ACL SETUSER/DELUSER 须 `confirm=true`）、`redis_eval`（`script` 走 EVAL、`sha` 走 EVALSHA + keys/args）；`db_query` 在 Redis 配置上按空格拆分命令行执行单条命令；`db_test` / `db_version` 支持 Redis（PING + INFO server）
+- **Elasticsearch 工具**：手写 HTTP/1.1 客户端（`es.rs`，Basic 认证、chunked 响应解析、8 MiB 响应上限）——新增 `es_search`（`index` 可省（用配置索引或全部），`body` / `query` / `queryString`，`size` 默认 10 最大 200，`from` 最大 100000；索引与请求路径校验防注入）、`es_request`（任意 GET/POST/PUT/DELETE/HEAD/PATCH 路径，如 `/_cat/indices?format=json`、`/{index}/_mapping`）、`db_version`（GET / 版本/集群信息）；`db_test` 探测 `GET /`；`db_query` 在 ES 配置上返回改用 ES 工具的指引
+- **JVM 诊断（5 工具，零新增 crate 依赖）**：全部外部短命进程采集（`jstat`/`jcmd`，从项目绑定 JDK → `JAVA_HOME` → `PATH` 查找，缺工具报「JRE 缺工具」），`try_wait` 轮询超时 + 强制结束进程 + 有界输出捕获（最多 4 MiB）：`jvm_info`（jstat -gcutil 不 STW + jcmd VM.flags/VM.version，解析 MaxHeapSize 与各代使用率/GC 次数与耗时）、`thread_dump`（Thread.print -l：线程总数/状态统计/死锁检测与死锁链，默认只列 BLOCKED 与名称命中 filter，`maxThreads` 默认 40 最大 200、`maxFrames` 默认 30 最大 100）、`heap_histo`（GC.class_histogram 按字节降序 Top N，**会触发一次 Full GC**，必须 `confirm=true`）、`diagnose`（jvm_info + 线程摘要 + 最近 30 条 ERROR 日志 + 监听端口）、`list_java_processes`（jcmd -l，标注是否 javamgr 管理/项目名/监听端口）
+- **P0 闭环工具**：`wait_project`（等日志子串 `logPattern` / 端口可连 / 进程退出 `untilExit`，`timeoutSeconds` 默认 30 最大 120，200 ms 轮询并以 512 KiB 滑动窗口扫日志，返回状态/端口/日志尾部，替代 Agent 反复轮询）、`health_check`（进程存活 + 监听/配置端口可连 + 可选 `httpPath` HTTP GET 探测，返回 `healthy` 与耗时明细）、`get_test_report`（`tests/<id>.json` + 解析 `target/surefire-reports/TEST-*.xml`：用例总数/失败/错误/跳过/耗时与失败用例类名、方法名、断言消息、异常类型，最多 100 条）、`list_projects` 增加 `port` / `ports` / `configuredPort` 与 `testStatus` / `testExitCode` / `lastTestAt`
+- **MCP 工具 19 → 33**（新增 14 个：`wait_project` / `health_check` / `get_test_report` / `get_audit_log` / `jvm_info` / `thread_dump` / `heap_histo` / `diagnose` / `list_java_processes` / `db_version` / `redis_command` / `redis_eval` / `es_search` / `es_request`）；`initialize` 版本同步为 0.3.0（`plugin.json` 0.3.0）；`db_query` 结果增加 `engine`，`db_query` / `redis_command` schema 补 `confirm`
+- **回归**：`cargo test` 97 passed；`scripts/mcp_stability.py` 20 个套件 259 场景全部 PASS（修正 Linux 夹具数据目录：子进程设 `XDG_DATA_HOME` 指向夹具的 `Library/Application Support`；更新引擎错误文案断言与 33 工具清单断言）；端到端验证 Redis/ES（本地假 RESP2/HTTP 服务端）与审计脱敏全部通过
+
 ## 0.2.0
 
 - **日志折行改为按容器宽度自适应（放大视图 + 普通日志框）**：按 Winc 上报的面板宽度与实测字符宽度（6.93 逻辑像素/列；面板 1142 时放大视图约 157 列、两列卡片普通框约 72 列，中文/全角按 2 列）动态计算折行列数，超出边界才折行，修正此前 96 列硬上限导致右侧大片留白就提前折行的问题；续行前缀「  ↩ 」占用的 4 列已从续行正文宽度中扣除，避免续行超宽

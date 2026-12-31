@@ -3,17 +3,23 @@
 //! 协议：Winc 启动本进程，经 stdin/stdout 以 Content-Length 分帧交换 JSON-RPC 消息。
 //! 事件循环在主线程；读线程、每个子进程的输出线程与等待线程经通道投递事件。
 
+mod audit;
 mod bridge;
 mod db;
+mod es;
 mod jdk;
+mod jvmdiag;
 mod logbuf;
+mod logpipe;
 mod mcp;
 mod page;
 mod procman;
 mod proto;
+mod redis;
 mod runs;
 mod scan;
 mod store;
+mod testreport;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -110,8 +116,12 @@ enum Ask {
 enum Event {
     /// Winc 发来的一条消息。
     Message(Value),
-    /// 某个子进程输出的一行（已解码、去行尾）。
-    Output { pid: u32, line: String },
+    /// 某个子进程输出的一行（已解码、去行尾；`stream` 标明来自 stdout 还是 stderr）。
+    Output {
+        pid: u32,
+        line: String,
+        stream: logpipe::Stream,
+    },
     /// 某个子进程退出。
     Exited { pid: u32, code: i32 },
     /// 定时推进（宽限期、强杀、界面刷新）。
@@ -152,6 +162,21 @@ struct LogUi {
     paused: bool,
     /// 暂停时的冻结快照：（head, body, matches）。
     frozen: Option<(String, String, Option<usize>)>,
+}
+
+/// 一次日志读取的结果（带行号游标，供智能体增量拉取）。
+#[derive(Debug, Clone)]
+pub struct LogRead {
+    /// 命中过滤条件的日志行（最多 `max_lines` 行）。
+    pub lines: Vec<String>,
+    /// 源文件总行数（游标定位的基准）。
+    pub total_lines: usize,
+    /// 下次增量读取应传的 `sinceSeq`。
+    pub next_seq: usize,
+    /// 日志来源：`runtime` / `test`。
+    pub source: String,
+    /// 源文件不存在（例如还没跑过测试）。
+    pub missing: bool,
 }
 
 /// 应用状态。
@@ -265,8 +290,10 @@ pub struct App {
     db_search: String,
     /// 已生效的数据库搜索词（按配置名称 / 主机 IP / 端口 / 用户名模糊匹配）。
     db_search_applied: String,
-    /// 数据库类型筛选：`全部` / `mysql` / `postgres`。
+    /// 数据库类型筛选：`全部` / `mysql` / `postgres` / `doris` / `redis` / `es`。
     db_kind_filter: String,
+    /// MCP 客户端自报身份（`initialize` 的 clientInfo，`name/version`），写进审计日志。
+    mcp_client: String,
 }
 
 impl App {
@@ -348,6 +375,7 @@ impl App {
             db_search: String::new(),
             db_search_applied: String::new(),
             db_kind_filter: "全部".to_owned(),
+            mcp_client: String::new(),
             dbs,
             dbs_error,
             db_mtime,
@@ -933,7 +961,7 @@ impl App {
     }
 
     /// 项目绑定的 JDK home：项目 → 设置 `defaultJdk` → `JAVA_HOME` → 空（`PATH`）。
-    fn jdk_home_for(&self, project: &Project) -> Option<PathBuf> {
+    pub(crate) fn jdk_home_for(&self, project: &Project) -> Option<PathBuf> {
         let from_project = project.jdk.trim();
         if !from_project.is_empty() {
             return Some(PathBuf::from(from_project));
@@ -1029,7 +1057,7 @@ impl App {
     fn handle(&mut self, event: Event) {
         match event {
             Event::Message(message) => self.handle_message(message),
-            Event::Output { pid, line } => self.handle_output(pid, line),
+            Event::Output { pid, line, stream } => self.handle_output_from(pid, line, stream),
             Event::Exited { pid, code } => self.handle_exit(pid, code),
             Event::Tick => self.tick(),
             Event::Reload => {
@@ -1377,8 +1405,13 @@ impl App {
         }
     }
 
-    /// 子进程输出一行。
+    /// 子进程输出一行（测试与旧调用点用，视为 stdout）。
     fn handle_output(&mut self, pid: u32, line: String) {
+        self.handle_output_from(pid, line, logpipe::Stream::Stdout);
+    }
+
+    /// 子进程输出一行；`_stream` 保留来源标记（当前按内容推断级别，stdout/stderr 统一落盘）。
+    fn handle_output_from(&mut self, pid: u32, line: String, _stream: logpipe::Stream) {
         let Some((project, kind)) = self.pid_owner.get(&pid).cloned() else {
             return;
         };
@@ -2380,7 +2413,10 @@ impl App {
             return;
         }
         if id == "db-kind-filter" {
-            self.db_kind_filter = option_text(&params["value"], &["全部", "mysql", "postgres"]);
+            self.db_kind_filter = option_text(
+                &params["value"],
+                &["全部", "mysql", "postgres", "doris", "redis", "es"],
+            );
             if self.db_kind_filter.is_empty() {
                 self.db_kind_filter = "全部".to_owned();
             }
@@ -2401,7 +2437,7 @@ impl App {
         }
         if let Some(form) = &mut self.db_form {
             if id == "dbf-kind" {
-                let kind = option_text(&params["value"], &["mysql", "postgres"]);
+                let kind = option_text(&params["value"], &["mysql", "postgres", "doris", "redis", "es"]);
                 form.set_kind(&kind);
                 self.db_test.remove("form");
                 self.dirty = true;
@@ -3127,30 +3163,94 @@ impl App {
         keyword: &str,
         max_lines: usize,
     ) -> Vec<String> {
-        let file = self
-            .logs_dir_path()
-            .map(|dir| dir.join(format!("{id}.log")));
+        self.read_log_advanced(id, "runtime", min, keyword, max_lines, None)
+            .lines
+    }
+
+    /// 流式读取日志（逐行扫描文件、内存只保留结果窗口，不再整文件读入）：
+    /// `source` 为 `runtime`（`<id>.log`）或 `test`（`<id>.test.log`）；
+    /// `cursor` 为 0 起的行号起点，给了就取从该行起的前 `max_lines` 条命中并回传 `next_seq`，
+    /// 不给则返回尾部 `max_lines` 条命中。`total_lines` / `next_seq` 用于增量拉取不重不漏。
+    pub fn read_log_advanced(
+        &self,
+        id: &str,
+        source: &str,
+        min: Option<Level>,
+        keyword: &str,
+        max_lines: usize,
+        cursor: Option<usize>,
+    ) -> LogRead {
+        let file = if source == "test" {
+            self.test_log_path(id)
+        } else {
+            self.logs_dir_path()
+                .map(|dir| dir.join(format!("{id}.log")))
+        };
+        let needle = keyword.to_lowercase();
+        let mut result = LogRead {
+            lines: Vec::new(),
+            total_lines: 0,
+            next_seq: cursor.unwrap_or(0),
+            source: source.to_owned(),
+            missing: true,
+        };
         if let Some(file) = file
-            && let Ok(content) = std::fs::read_to_string(&file)
+            && let Ok(handle) = std::fs::File::open(&file)
         {
-            let needle = keyword.to_lowercase();
-            let matching: Vec<String> = content
-                .lines()
-                .filter(|line| {
-                    min.is_none_or(|min| {
-                        logbuf::parse_stamped_level(line).is_some_and(|level| level >= min)
-                    })
-                })
-                .filter(|line| needle.is_empty() || line.to_lowercase().contains(&needle))
-                .map(str::to_owned)
-                .collect();
-            let start = matching.len().saturating_sub(max_lines);
-            return matching[start..].to_vec();
+            result.missing = false;
+            let reader = std::io::BufReader::new(handle);
+            let mut total = 0usize;
+            let mut next_seq = cursor.unwrap_or(0);
+            let mut window: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+            let mut filled = false;
+            for line in reader.lines().map_while(Result::ok) {
+                let index = total;
+                total += 1;
+                let matches = min.is_none_or(|min| {
+                    logbuf::parse_stamped_level(&line).is_some_and(|level| level >= min)
+                }) && (needle.is_empty() || line.to_lowercase().contains(&needle));
+                if !matches {
+                    continue;
+                }
+                match cursor {
+                    Some(start) => {
+                        if index >= start && !filled {
+                            result.lines.push(line);
+                            next_seq = index + 1;
+                            if result.lines.len() >= max_lines {
+                                filled = true;
+                            }
+                        }
+                    }
+                    None => {
+                        window.push_back(line);
+                        while window.len() > max_lines {
+                            window.pop_front();
+                        }
+                    }
+                }
+            }
+            if cursor.is_none() {
+                result.lines = window.into_iter().collect();
+                next_seq = total;
+            } else if !filled {
+                next_seq = total;
+            }
+            result.total_lines = total;
+            result.next_seq = next_seq;
+            return result;
         }
-        match self.logs.get(id) {
-            Some(log) => log.view_lines(min, keyword, max_lines),
-            None => Vec::new(),
+        // 文件不存在：运行日志回退内存缓冲（测试日志没有内存缓冲）。
+        if source == "runtime"
+            && let Some(log) = self.logs.get(id)
+        {
+            result.lines = log.view_lines(min, keyword, max_lines);
+            result.total_lines = result.lines.len();
+            result.next_seq = result.total_lines;
+            return result;
         }
+        result.missing = true;
+        result
     }
 
     /// 打开项目的日志文件（在编辑器中查看全文）。
@@ -3260,13 +3360,15 @@ impl App {
         kind: ProcKind,
     ) {
         let tx = self.events.clone();
-        pipe_lines(stdout, proc.pid, tx.clone());
-        pipe_lines(stderr, proc.pid, tx.clone());
+        // 两路流交给统一管线（字节读 + 有界队列背压 + 单泵拼行 + 单行上限），拿到排空信号。
+        let drained = logpipe::attach(stdout, stderr, proc.pid, tx.clone());
         let pid = proc.pid;
         let project = project.to_owned();
         std::thread::spawn(move || {
             let code = waiter.join().unwrap_or(-1);
             let _ = (project, kind);
+            // 退出排空：等管道里剩余的输出送完（最多 DRAIN），避免最后几行日志丢失。
+            let _ = drained.recv_timeout(logpipe::DRAIN);
             let _ = tx.send(Event::Exited { pid, code });
         });
     }
@@ -3532,32 +3634,6 @@ fn spawn_clipboard(program: &str, args: &[&str], bytes: Vec<u8>) -> bool {
     }
     drop(stdin);
     matches!(child.wait(), Ok(status) if status.success())
-}
-
-/// 按行读流，解码后投递事件。
-fn pipe_lines(stream: Box<dyn std::io::Read + Send>, pid: u32, tx: Sender<Event>) {
-    std::thread::spawn(move || {
-        let mut reader = std::io::BufReader::new(stream);
-        let mut bytes = Vec::new();
-        loop {
-            bytes.clear();
-            match reader.read_until(b'\n', &mut bytes) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = logbuf::decode_line(&bytes);
-                    if tx
-                        .send(Event::Output {
-                            pid,
-                            line: line.trim_end_matches(['\r', '\n']).to_owned(),
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    });
 }
 
 /// 入口：按 `--mcp` 分发模式。
@@ -5808,5 +5884,232 @@ mod tests {
         let _ = new_pid;
         let _ = std::fs::remove_dir_all(&fixture);
         let _ = std::fs::remove_dir_all(app.data_base());
+    }
+
+    // ── 新增 MCP 工具：日志游标 / 测试报告 / 引擎配置 / 审计 / 诊断护栏 ──
+
+    #[test]
+    fn mcp_new_tools_cursor_report_engines_audit_and_guards() {
+        let (mut app, out) = test_app_with_out();
+        app.headless = true;
+        let base = app.data_base();
+        std::fs::create_dir_all(&base).unwrap();
+
+        let fixture = std::env::temp_dir().join(format!("winc-mcp-new-{}", new_id()));
+        std::fs::create_dir_all(fixture.join("target/surefire-reports")).unwrap();
+        let mut project = test_project("p1", "demo");
+        project.jar = fixture.join("demo.jar");
+        std::fs::write(&project.jar, b"x").unwrap();
+        app.store.save(&[project.clone()]).unwrap();
+        app.reload_projects();
+
+        let logs_dir = app.logs_dir_path().unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("p1.log"),
+            "00:00:00 INFO start\n00:00:01 ERROR boom\n00:00:02 INFO done\n",
+        )
+        .unwrap();
+        std::fs::write(logs_dir.join("p1.test.log"), "00:00:03 INFO test-case\n").unwrap();
+
+        std::fs::write(
+            fixture.join("target/surefire-reports/TEST-com.demo.OwnerTest.xml"),
+            r#"<testsuite name="com.demo.OwnerTest" tests="2" failures="1" errors="0" skipped="0" time="0.5"><testcase name="ok" classname="com.demo.OwnerTest" time="0.1"/><testcase name="bad" classname="com.demo.OwnerTest" time="0.4"><failure message="expected 1 but was 2" type="AssertionError"/></testcase></testsuite>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(base.join("tests")).unwrap();
+        std::fs::write(
+            base.join("tests/p1.json"),
+            r#"{"run_id":"r1","project":"p1","args":"test","source":"mcp","started_at":1000,"finished_at":1500,"exit_code":1,"status":"failed"}"#,
+        )
+        .unwrap();
+
+        let out_lines = |buf: &Arc<Mutex<Vec<u8>>>| -> Vec<Value> {
+            String::from_utf8_lossy(&buf.lock().unwrap())
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect()
+        };
+        let call = |app: &mut App, out: &Arc<Mutex<Vec<u8>>>, id: u64, name: &str, args: Value| -> Value {
+            crate::mcp::handle_message(
+                app,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+            );
+            out_lines(out).last().cloned().expect("tool reply")
+        };
+        let payload = |reply: &Value| -> Value {
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+            serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+        };
+
+        // initialize 带 clientInfo → 后续写进审计。
+        crate::mcp::handle_message(
+            &mut app,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"claude-code","version":"2.1"}}}),
+        );
+
+        // tools/list 含全部新工具。
+        crate::mcp::handle_message(
+            &mut app,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        );
+        let names: Vec<String> = out_lines(&out).last().unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        for expected in [
+            "read_logs",
+            "wait_project",
+            "health_check",
+            "get_test_report",
+            "get_audit_log",
+            "jvm_info",
+            "thread_dump",
+            "heap_histo",
+            "diagnose",
+            "list_java_processes",
+            "db_version",
+            "redis_command",
+            "redis_eval",
+            "es_search",
+            "es_request",
+        ] {
+            assert!(names.contains(&expected.to_string()), "缺少工具 {expected}");
+        }
+
+        // read_logs：尾部 + 过滤 + 游标增量 + test 来源。
+        let tail = payload(&call(&mut app, &out, 10, "read_logs", json!({"project":"p1","lines":2})));
+        assert_eq!(tail["totalLines"], 3);
+        assert_eq!(tail["nextSeq"], 3);
+        assert_eq!(tail["lines"].as_array().unwrap().len(), 2);
+        let page1 = payload(&call(&mut app, &out, 11, "read_logs", json!({"project":"p1","sinceSeq":0,"lines":1})));
+        assert_eq!(page1["lines"][0], "00:00:00 INFO start");
+        assert_eq!(page1["nextSeq"], 1);
+        let page2 = payload(&call(&mut app, &out, 12, "read_logs", json!({"project":"p1","sinceSeq":1,"lines":10})));
+        assert_eq!(page2["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(page2["nextSeq"], 3);
+        let only_error = payload(&call(&mut app, &out, 13, "read_logs", json!({"project":"p1","level":"ERROR"})));
+        assert_eq!(only_error["lines"].as_array().unwrap().len(), 1);
+        let test_log = payload(&call(&mut app, &out, 14, "read_logs", json!({"project":"p1","source":"test"})));
+        assert_eq!(test_log["lines"][0], "00:00:03 INFO test-case");
+
+        // get_test_report：记录 + surefire 用例级结果。
+        let report = payload(&call(&mut app, &out, 20, "get_test_report", json!({"project":"p1"})));
+        assert_eq!(report["record"]["status"], "failed");
+        assert_eq!(report["record"]["exitCode"], 1);
+        assert_eq!(report["summary"]["tests"], 2);
+        assert_eq!(report["summary"]["failures"], 1);
+        assert_eq!(report["failedCaseCount"], 1);
+        assert_eq!(report["failedCases"][0]["name"], "bad");
+        assert_eq!(report["failedCases"][0]["message"], "expected 1 but was 2");
+
+        // wait_project：未运行项目等端口 → 报错；等日志模式能命中已有输出。
+        let wait_err = call(&mut app, &out, 30, "wait_project", json!({"project":"p1","timeoutSeconds":1}));
+        assert_eq!(wait_err["result"]["isError"], true);
+        let waited = payload(&call(
+            &mut app,
+            &out,
+            31,
+            "wait_project",
+            json!({"project":"p1","logPattern":"error boom","timeoutSeconds":2}),
+        ));
+        assert_eq!(waited["ok"], true);
+        assert_eq!(waited["matched"], "logPattern");
+
+        // health_check：未运行 → healthy=false。
+        let health = payload(&call(&mut app, &out, 32, "health_check", json!({"project":"p1"})));
+        assert_eq!(health["healthy"], false);
+        assert_eq!(health["configuredPort"], Value::Null);
+
+        // jvm 诊断护栏：未运行项目给出明确错误；heap_histo 不确认直接拒绝。
+        let diag_err = call(&mut app, &out, 40, "jvm_info", json!({"project":"p1"}));
+        assert_eq!(diag_err["result"]["isError"], true);
+        let heap_err = call(&mut app, &out, 41, "heap_histo", json!({"project":"p1"}));
+        assert!(heap_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("confirm=true"));
+
+        // 引擎配置：redis / es / doris 添加、默认端口、用户名可空。
+        let added = payload(&call(
+            &mut app,
+            &out,
+            50,
+            "db_add",
+            json!({"name":"redis-dev","kind":"redis","host":"127.0.0.1","password":"secret","database":"2"}),
+        ));
+        assert_eq!(added["added"], true);
+        let added_es = payload(&call(
+            &mut app,
+            &out,
+            51,
+            "db_add",
+            json!({"name":"es-dev","kind":"elasticsearch","host":"127.0.0.1","user":"elastic","password":"pw"}),
+        ));
+        assert_eq!(added_es["added"], true);
+        let added_doris = payload(&call(
+            &mut app,
+            &out,
+            52,
+            "db_add",
+            json!({"name":"doris-dev","kind":"doris","host":"127.0.0.1","user":"root","password":""}),
+        ));
+        assert_eq!(added_doris["added"], true);
+        let missing = call(&mut app, &out, 53, "db_add", json!({"name":"bad","kind":"mysql","host":"127.0.0.1"}));
+        assert!(missing["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("缺少参数 user"));
+
+        let list = payload(&call(&mut app, &out, 54, "db_list", json!({})));
+        let dbs = list["databases"].as_array().unwrap();
+        let redis = dbs.iter().find(|d| d["name"] == "redis-dev").unwrap();
+        assert_eq!(redis["kind"], "redis");
+        assert_eq!(redis["kindLabel"], "Redis");
+        assert_eq!(redis["port"], 6379);
+        let es = dbs.iter().find(|d| d["name"] == "es-dev").unwrap();
+        assert_eq!(es["kind"], "es");
+        assert_eq!(es["port"], 9200);
+        let doris = dbs.iter().find(|d| d["name"] == "doris-dev").unwrap();
+        assert_eq!(doris["kind"], "doris");
+        assert_eq!(doris["port"], 9030);
+
+        // redis 高危命令护栏（不连库，先被 confirm 拦下）；引擎不匹配给出指引。
+        let risky = call(&mut app, &out, 55, "redis_command", json!({"database":"redis-dev","command":"FLUSHALL"}));
+        assert!(risky["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("confirm=true"));
+        let mismatch = call(&mut app, &out, 56, "es_search", json!({"database":"redis-dev","queryString":"x"}));
+        assert!(mismatch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("不是 Elasticsearch"));
+        let es_sql = call(&mut app, &out, 57, "db_query", json!({"database":"es-dev","sql":"SELECT 1"}));
+        assert!(es_sql["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("es_search"));
+
+        // 审计日志：记录调用、脱敏密码、带客户端身份与耗时。
+        let audit = payload(&call(&mut app, &out, 60, "get_audit_log", json!({"limit":200})));
+        let entries = audit["entries"].as_array().unwrap();
+        assert!(entries.len() >= 10);
+        let add_entry = entries
+            .iter()
+            .find(|entry| entry["tool"] == "db_add" && entry["args"]["name"] == "redis-dev")
+            .unwrap();
+        assert_eq!(add_entry["args"]["password"], "***");
+        assert_eq!(add_entry["client"], "claude-code/2.1");
+        assert_eq!(add_entry["ok"], true);
+        assert!(add_entry["durationMs"].is_number());
+        let failed_entry = entries.iter().find(|entry| entry["tool"] == "jvm_info").unwrap();
+        assert_eq!(failed_entry["ok"], false);
+        assert!(failed_entry["error"].as_str().unwrap().contains("项目未运行"));
+
+        let _ = std::fs::remove_dir_all(&fixture);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

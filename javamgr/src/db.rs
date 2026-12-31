@@ -19,7 +19,8 @@ pub struct Database {
     pub id: String,
     /// 显示名称。
     pub name: String,
-    /// 数据库引擎：`mysql`（缺省）或 `postgres`（接受 pg / pgsql 别名）。
+    /// 数据库引擎：`mysql`（缺省）/ `postgres` / `doris` / `redis` / `es`
+    /// （PostgreSQL 接受 pg / pgsql 别名，ES 接受 elasticsearch 别名）。
     #[serde(default)]
     pub kind: String,
     /// 数据库主机（隧道时为「跳板机视角」的目标主机）。
@@ -48,9 +49,16 @@ fn default_port() -> u16 {
 }
 
 /// 各引擎的缺省端口（用户未显式给端口时由 `db_add` 写入配置）。
+/// MySQL 3306 / PostgreSQL 5432 / Doris 9030（FE MySQL 协议端口）/ Redis 6379 / Elasticsearch 9200。
 pub fn default_port_for(kind: &str) -> u16 {
     if is_postgres_kind(kind) {
         5432
+    } else if is_doris_kind(kind) {
+        9030
+    } else if is_redis_kind(kind) {
+        6379
+    } else if is_es_kind(kind) {
+        9200
     } else {
         3306
     }
@@ -64,6 +72,56 @@ pub fn is_postgres_kind(kind: &str) -> bool {
     )
 }
 
+/// 引擎名是否为 Apache Doris（走 MySQL 协议，FE 缺省 9030）。
+pub fn is_doris_kind(kind: &str) -> bool {
+    matches!(kind.trim().to_lowercase().as_str(), "doris" | "apache-doris" | "dorisdb")
+}
+
+/// 引擎名是否为 Redis（接受 redis）。
+pub fn is_redis_kind(kind: &str) -> bool {
+    kind.trim().eq_ignore_ascii_case("redis")
+}
+
+/// 引擎名是否为 Elasticsearch（接受 es / elasticsearch / elastic）。
+pub fn is_es_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_lowercase().as_str(),
+        "es" | "elasticsearch" | "elastic"
+    )
+}
+
+/// 规范化引擎名：`mysql` / `postgres` / `doris` / `redis` / `es`；未知返回 `None`。
+pub fn normalize_kind(kind: &str) -> Option<&'static str> {
+    let trimmed = kind.trim();
+    if trimmed.is_empty() {
+        return Some("mysql");
+    }
+    if is_postgres_kind(trimmed) {
+        Some("postgres")
+    } else if is_doris_kind(trimmed) {
+        Some("doris")
+    } else if is_redis_kind(trimmed) {
+        Some("redis")
+    } else if is_es_kind(trimmed) {
+        Some("es")
+    } else if trimmed.eq_ignore_ascii_case("mysql") {
+        Some("mysql")
+    } else {
+        None
+    }
+}
+
+/// 引擎展示名。
+pub fn kind_label(kind: &str) -> &'static str {
+    match normalize_kind(kind) {
+        Some("postgres") => "PostgreSQL",
+        Some("doris") => "Doris",
+        Some("redis") => "Redis",
+        Some("es") => "Elasticsearch",
+        _ => "MySQL",
+    }
+}
+
 impl Database {
     /// 本配置是否为 PostgreSQL。
     pub fn is_postgres(&self) -> bool {
@@ -73,6 +131,26 @@ impl Database {
     /// 见 [`is_postgres_kind`]。
     pub fn kind_is_postgres(kind: &str) -> bool {
         is_postgres_kind(kind)
+    }
+
+    /// 是否为 Doris。
+    pub fn is_doris(&self) -> bool {
+        is_doris_kind(&self.kind)
+    }
+
+    /// 是否为 Redis。
+    pub fn is_redis(&self) -> bool {
+        is_redis_kind(&self.kind)
+    }
+
+    /// 是否为 Elasticsearch。
+    pub fn is_es(&self) -> bool {
+        is_es_kind(&self.kind)
+    }
+
+    /// 展示用引擎名（MySQL / PostgreSQL / Doris / Redis / Elasticsearch）。
+    pub fn kind_label(&self) -> &'static str {
+        kind_label(&self.kind)
     }
 }
 
@@ -522,7 +600,7 @@ fn http_connect(
 }
 
 /// 标准 Base64 编码（HTTP Basic 代理认证用）。
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -688,11 +766,7 @@ pub fn test_via(db: &Database, existing: Option<u16>) -> (TestReport, Option<Tun
         port = db.port;
     }
 
-    let engine = if db.is_postgres() {
-        "PostgreSQL"
-    } else {
-        "MySQL"
-    };
+    let engine = db.kind_label();
     match probe_database(db, &host, port) {
         Ok(detail) => steps.push(TestStep {
             name: format!("连接数据库 {engine}"),
@@ -829,9 +903,14 @@ fn probe_proxy_handshake(proxy: &Proxy, target_host: &str, target_port: u16) -> 
 }
 
 /// 实际连接数据库并执行一次探测查询，返回版本等说明。
+/// Doris 走 MySQL 协议（`probe_mysql`）；Redis / ES 各自走专用探测。
 pub fn probe_database(db: &Database, host: &str, port: u16) -> Result<String, String> {
     if db.is_postgres() {
         probe_pg(db, host, port)
+    } else if db.is_redis() {
+        crate::redis::probe(db, host, port)
+    } else if db.is_es() {
+        crate::es::probe(db, host, port)
     } else {
         probe_mysql(db, host, port)
     }
@@ -851,9 +930,10 @@ fn probe_mysql(db: &Database, host: &str, port: u16) -> Result<String, String> {
         });
     let mut conn = mysql::Conn::new(opts).map_err(|e| format!("连接失败：{e}"))?;
     let version: Option<String> = conn.query_first("SELECT VERSION()").ok().flatten();
+    let label = db.kind_label();
     Ok(match version {
-        Some(version) => format!("MySQL {version}（{host}:{port}）"),
-        None => format!("连接成功（{host}:{port}）"),
+        Some(version) => format!("{label} {version}（{host}:{port}）"),
+        None => format!("{label} 连接成功（{host}:{port}）"),
     })
 }
 
@@ -1156,13 +1236,79 @@ pub fn query_via(
     Ok((outcome, None))
 }
 
-/// 按配置的引擎执行（MySQL / PostgreSQL）。
+/// 按配置的引擎执行 SQL（MySQL / PostgreSQL；Doris 走 MySQL 协议）。
+/// Redis / ES 不走 SQL 通道，误用 `db_query` 时给出明确指引。
 fn run_query(db: &Database, host: &str, port: u16, sql: &str) -> Result<QueryOutcome, String> {
+    if db.is_redis() {
+        return Err("Redis 配置不支持 SQL：请用 redis_command / redis_eval 工具".into());
+    }
+    if db.is_es() {
+        return Err("Elasticsearch 配置不支持 SQL：请用 es_search / es_request 工具".into());
+    }
     if db.is_postgres() {
         query_pg(db, host, port, sql)
     } else {
         query_mysql(db, host, port, sql)
     }
+}
+
+/// 解析后的连接目标：直连 / SSH 隧道（复用或新开）/ 普通代理本地转发。
+/// 临时转发句柄与隧道句柄都挂在结构体上，离开作用域即回收转发（隧道句柄由调用方登记复用）。
+pub struct Target {
+    /// 实际连接的主机（隧道/代理时为 `127.0.0.1`）。
+    pub host: String,
+    /// 实际连接的端口（隧道/代理时为本地端口）。
+    pub port: u16,
+    /// 新开的 SSH 隧道（复用已有隧道时为 `None`）。
+    pub tunnel: Option<TunnelHandle>,
+    /// 临时代理本地转发（代理路径才有）。
+    pub forward: Option<ProxyForward>,
+    /// 连接路径：`direct` / `proxy` / `ssh`。
+    pub route: &'static str,
+}
+
+/// 把配置解析成可连的（host, port），并顺带建好隧道 / 代理转发。规则与 [`query_via`] 一致：
+/// 有 SSH 隧道先复用 `existing`（可连时），否则新开；有普通代理起临时本地转发；否则直连。
+pub fn open_target(db: &Database, existing: Option<u16>) -> Result<Target, String> {
+    if db.tunnel.is_some() {
+        if let Some(port) = existing
+            && TcpStream::connect(("127.0.0.1", port)).is_ok()
+        {
+            return Ok(Target {
+                host: "127.0.0.1".into(),
+                port,
+                tunnel: None,
+                forward: None,
+                route: "ssh",
+            });
+        }
+        let handle = open_tunnel(db).map_err(|e| format!("隧道建立失败：{e}"))?;
+        return Ok(Target {
+            host: "127.0.0.1".into(),
+            port: handle.local_port,
+            tunnel: Some(handle),
+            forward: None,
+            route: "ssh",
+        });
+    }
+    if let Some(proxy) = &db.proxy {
+        let forward = open_proxy_forward(proxy, &db.host, db.port)
+            .map_err(|e| format!("代理本地转发失败：{e}"))?;
+        return Ok(Target {
+            host: "127.0.0.1".into(),
+            port: forward.local_port,
+            tunnel: None,
+            forward: Some(forward),
+            route: "proxy",
+        });
+    }
+    Ok(Target {
+        host: db.host.clone(),
+        port: db.port,
+        tunnel: None,
+        forward: None,
+        route: "direct",
+    })
 }
 
 /// PostgreSQL 执行：走简单查询协议（simple query），由服务端按完整脚本语法解析，
@@ -1401,9 +1547,9 @@ impl Default for DbForm {
 }
 
 impl DbForm {
-    /// 从已有配置构造编辑表单。
+    /// 从已有配置构造编辑表单（保留 redis / doris / es 等引擎类型，不被截成 mysql）。
     pub fn from_db(db: &Database) -> Self {
-        let kind = if db.is_postgres() { "postgres" } else { "mysql" }.to_owned();
+        let kind = normalize_kind(&db.kind).unwrap_or("mysql").to_owned();
         let (ssh_enabled, jump, jump_port, key, tunnel_password, to_host, to_port) =
             match &db.tunnel {
                 Some(t) => (
@@ -1487,7 +1633,7 @@ impl DbForm {
 
     /// 切换引擎：端口为空或仍是旧引擎默认端口时联动改为新引擎默认端口。
     pub fn set_kind(&mut self, kind: &str) {
-        let normalized = if is_postgres_kind(kind) { "postgres" } else { "mysql" };
+        let normalized = normalize_kind(kind).unwrap_or("mysql");
         if normalized == self.kind {
             return;
         }
@@ -1506,7 +1652,7 @@ impl DbForm {
         if self.host.trim().is_empty() {
             return Err("请填写数据库主机地址".into());
         }
-        if self.user.trim().is_empty() {
+        if self.user.trim().is_empty() && !is_redis_kind(&self.kind) && !is_es_kind(&self.kind) {
             return Err("请填写数据库用户名".into());
         }
         let port: u16 = if self.port.trim().is_empty() {
@@ -1519,7 +1665,7 @@ impl DbForm {
                 .filter(|p| *p > 0)
                 .ok_or_else(|| format!("端口「{}」无效（应为 1-65535）", self.port))?
         };
-        let kind = if self.kind_is_pg() { "postgres" } else { "mysql" };
+        let kind = normalize_kind(&self.kind).unwrap_or("mysql");
         if self.ssh_enabled && self.proxy_enabled {
             return Err("SSH 隧道与普通代理只能启用一种，请取消其中一个".into());
         }

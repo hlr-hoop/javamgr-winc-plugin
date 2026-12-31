@@ -129,6 +129,35 @@ pub fn spawn(spec: &LaunchSpec) -> io::Result<Spawned> {
     })
 }
 
+/// 进程是否仍存活（只探测，不发终止信号）。Windows 走 `tasklist` 过滤，Unix 用信号 0 探测。
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY：kill(pid, 0) 仅做存在性/权限探测，不投递任何信号。
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match output {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// 终止单个进程（隧道等辅助进程的退出回收）。
 pub fn kill_pid(pid: u32) {
     #[cfg(unix)]

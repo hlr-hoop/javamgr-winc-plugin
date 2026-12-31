@@ -121,6 +121,10 @@ class H:
             self.write_dbs(dbs)
         env = dict(os.environ)
         env["HOME"] = self.home
+        # Linux 上二进制按 XDG_DATA_HOME（缺省 ~/.local/share）解析数据目录；统一指到夹具的
+        # `Library/Application Support`，使 macOS 写法的夹具目录在各平台都生效。
+        if not sys.platform.startswith("darwin") and not sys.platform.startswith("win"):
+            env["XDG_DATA_HOME"] = os.path.join(self.home, "Library", "Application Support")
         env["PATH"] = BIN_DIR + os.pathsep + env.get("PATH", "")
         env["STABILITY_MVN_ARGS"] = self.mvn_args
         env["STABILITY_MVN_PID"] = self.mvn_pid
@@ -1784,7 +1788,7 @@ def suite_db_add():
                  r.desc(), not r.ok and ("缺少参数" in r.text))
 
     r = h.call("db_add", {"name": "badkind", "host": "127.0.0.1", "user": "u", "kind": "oracle"})
-    h.record("不支持的引擎", {"kind": "oracle"}, "isError: 不支持的引擎「oracle」（可选 mysql / postgres）",
+    h.record("不支持的引擎", {"kind": "oracle"}, "isError: 不支持的引擎「oracle」（可选 mysql / postgres / doris / redis / es）",
              r.desc(), not r.ok and "不支持的引擎" in r.text)
 
     r = h.call("db_add", {"name": "upper", "host": "127.0.0.1", "user": "u", "kind": "POSTGRES"})
@@ -2210,7 +2214,7 @@ def suite_protocol():
              json.dumps(res, ensure_ascii=False),
              res.get("protocolVersion") == "2025-03-26" and "tools" in (res.get("capabilities") or {})
              and (res.get("serverInfo") or {}).get("name") == "javamgr",
-             f"serverInfo.version={res.get('serverInfo', {}).get('version')}（已同步 plugin.json 0.2.0）")
+             f"serverInfo.version={res.get('serverInfo', {}).get('version')}（已同步 plugin.json 0.3.0）")
 
     # initialize 不带 params
     h.rpc_seq += 1
@@ -2230,6 +2234,9 @@ def suite_protocol():
         "stop_all_projects", "list_jdks", "create_project", "run_tests", "update_project",
         "build_project", "delete_project", "read_logs", "db_list", "db_query", "db_test",
         "db_add", "db_remove", "scan_jars",
+        "wait_project", "health_check", "get_test_report", "get_audit_log",
+        "jvm_info", "thread_dump", "heap_histo", "diagnose", "list_java_processes",
+        "db_version", "redis_command", "redis_eval", "es_search", "es_request",
     ])
     schemas_ok = all(
         t.get("description") and isinstance(t.get("inputSchema"), dict)
@@ -2239,7 +2246,7 @@ def suite_protocol():
         for t in tools
     )
     h.record("tools/list 工具清单与 schema", "tools/list",
-             "19 个工具与预期名称完全一致，每个含 description/inputSchema(type=object)/required 均在 properties 内",
+             "33 个工具与预期名称完全一致，每个含 description/inputSchema(type=object)/required 均在 properties 内",
              f"count={len(tools)} names={names} schemas_ok={schemas_ok}",
              names == expected and schemas_ok)
 

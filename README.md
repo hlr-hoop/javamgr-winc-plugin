@@ -11,11 +11,11 @@
 | 项目面板（卡片 / 状态红绿灯 / 排序） | 「Java 管理器」页面：卡片列表 + 状态圆点 + 批量勾选 |
 | 启动 / 停止 / 重启（幂等、杀进程树） | 启动 / 停止 / 重启按钮；Unix 杀进程组，Windows `taskkill /T /F`，3 秒超时强杀 |
 | stdout 捕获 + 级别过滤 + 关键字检索 | 内嵌日志区：固定尺寸（420px，不足 26 行补空行贴底、超出保留全部行由框内滚动条查看）+ 级别/关键字过滤/查询按钮 + 命中关键字高亮 + 放大模态（撑满屏幕、显示全部日志行不补空行、按列宽切片不折行 + 左右平移，尺寸未知时 540px） /还原 + 停止/恢复实时刷新 |
-| 日志落盘与轮转 | 默认 `logs/<项目id>.log`（时间戳 + 级别前缀），可在顶部「日志路径」改目录（写 `config.json` 持久化），10 MiB 轮转，保留 2 份（暂停刷新只冻结界面，后台照常记录落盘） |
+| 日志拦截与落盘 | 实时输出经子进程 stdout/stderr 管道捕获（16 KiB 读块 + 有界队列背压 + 单行 64 KiB 截断 + 退出 500 ms 排空，见「日志拦截」）；同时落盘 `logs/<项目id>.log`（时间戳 + 级别前缀），可在顶部「日志路径」改目录（写 `config.json` 持久化），10 MiB 轮转，保留 2 份（暂停刷新只冻结界面，后台照常记录落盘）。文件用于进程退出后 / 跨 MCP 会话回看、接管进程（管道无法重挂）、`read_logs` 游标与全量过滤、「打开日志文件」 |
 | JDK 扫描与绑定 | 「JDK」按钮：扫描 JAVA_HOME / 系统目录，快速面板选择绑定 |
 | Maven 管理 + 构建 | 「构建」按钮：`mvn <构建参数>`，输出并入项目日志，完成 / 失败通知 |
 | 扫描导入 jar | 「注册 jar」：系统文件对话框多选 jar，去重注册；MCP 侧另有 `scan_jars`（递归目录） |
-| **内嵌 MCP（19 工具，Agent 全管控）** | **同一二进制的 `--mcp` 模式**：stdio 版 MCP 服务器，19 个工具（见下） |
+| **内嵌 MCP（33 工具，Agent 全管控）** | **同一二进制的 `--mcp` 模式**：stdio 版 MCP 服务器，33 个工具（见下）；每次调用写审计日志 `mcp-audit.jsonl` |
 | 退出策略 keep + runs.json 重识别 | 同语义：退出不杀 java；`runs/<id>.json` 记 PID，重启后**跨进程重识别接管** |
 
 ## 界面与交互（双 Tab + 编辑区放大）
@@ -49,7 +49,9 @@
   可见卡片；MCP 触发启动/测试切视图时自动清空搜索，保证目标项目可见。
 - **日志路径配置**：Java 管理 Tab 工具栏下方新增「日志路径」输入框，默认 `logs`（相对数据目录），
   可填绝对路径或 `~/...`；「保存路径」校验可写后写入数据目录 `config.json` 并切换各项目日志落盘
-  目录（已有日志文件不迁移），「恢复默认 logs」一键切回。
+  目录（已有日志文件不迁移），「恢复默认 logs」一键切回。实时输出本身走 stdout/stderr 管道捕获
+  （不依赖该目录）；此配置控制的是**落盘文件**位置——进程退出后回看、接管进程日志、`read_logs`
+  扫描、「打开日志文件」都读这里（见「日志拦截」一节）。
 - **启动 / 重启前清空上次启动日志**：真正启动或重启项目前，清空内存缓冲并把 `<项目 id>.log`
   截断为空（**保留文件、不删除**），本次输出从头写入，不追加旧日志；文件存在但为空时界面与
   `read_logs` 以文件为准，不回显旧内存缓存。单元测试日志每次开始测试同样清空重写。
@@ -66,12 +68,12 @@
   按钮，也没有「Java」文字项）；面板工具栏不再放「放大到编辑区」按钮，避免冗余入口。
 - **数据库独立 Tab**：只展示数据库配置（引擎、host:port、库名、用户、密码隐藏、隧道状态），
   不含任何 Java 配置项。
-  - **手动配置**：「新增数据库配置」/「编辑配置」打开表单（名称、引擎 mysql/postgres 联动默认
-    端口 3306/5432、主机、端口、用户、密码隐藏输入、库名、可选 SSH 隧道参数或普通代理参数），
+  - **手动配置**：「新增数据库配置」/「编辑配置」打开表单（名称、引擎 mysql/postgres/doris/redis/es 联动默认
+    端口 3306/5432/9030/6379/9200、主机、端口、用户（Redis / ES 可留空）、密码隐藏输入、库名、可选 SSH 隧道参数或普通代理参数），
     密码框与代理密码框旁有 **「显示」/「隐藏」** 按钮可切换明文查看；「保存配置」落盘
     `databases.json`，支持原位修改与删除。
   - **测试连接**：数据库卡片与配置表单均有 **「测试连接」** 按钮，后台逐段探测并返回分步报告
-    （SSH 隧道 / 普通代理握手 → 数据库连通与 `SELECT VERSION()`），UI 内显示每步 ✓/✗ 与耗时。
+    （SSH 隧道 / 普通代理握手 → 数据库连通与版本探测：SQL 引擎 `SELECT VERSION()`、Redis `PING` + `INFO server`、ES `GET /`），Redis / ES 同样支持 SSH 隧道与普通代理，UI 内显示每步 ✓/✗ 与耗时。
   - **普通代理（SOCKS5 / HTTP CONNECT）**：与 SSH 隧道二选一；支持无认证与用户名/密码认证
     （HTTP 代理走 Basic），代理视角的目标地址即配置的数据库 host:port。
   - **SSH 隧道与跳板机密码**：表单新增「跳板机密码」输入框（隐藏/明文切换，同样有「显示」/「隐藏」
@@ -79,14 +81,16 @@
     `ssh`（不依赖 sshpass，脚本权限 0700、内容不含明文、认证成功/失败后立即删除），密码不出现在
     命令行；跳板机端口改用 `ssh -p` 传递，修复此前 `user@host:port` 写法被 OpenSSH 误当主机名
     导致隧道 4 秒超时的问题。MCP `db_add` 新增 `jumpPassword` 参数。
-  - **数据库搜索与类型筛选**：数据库 Tab 顶部有搜索框、类型下拉（全部 / mysql / postgres）、
+  - **数据库搜索与类型筛选**：数据库 Tab 顶部有搜索框、类型下拉（全部 / mysql / postgres / doris / redis / es）、
     **「查询」** 按钮与「清空筛选」按钮。搜索按 **配置名称 / 主机 IP / 端口 / 用户名** 模糊匹配
     （名称与主机忽略大小写子序列、主机与端口按数字/字符子串）；输入只更新草稿，按 **回车** 或点
     **「查询」** 才生效；类型下拉选择后即时筛选，可与关键字组合；有筛选时显示「显示 X / N 个
     数据库配置（类型：…）」，无匹配显示空状态提示；「清空筛选」同时重置关键字、生效词与类型。
   - **查询入口按需显示**：默认不显示查询区；只有点击某个数据库卡片上的 **「选择并查询」** 后，
     才在该卡片内展开 SQL/脚本输入框与结果表（再次点击或「收起查询」即隐藏）。支持多语句脚本并
-    按语句展示多个结果集。
+    按语句展示多个结果集。查询区面向 SQL 引擎（MySQL / PostgreSQL / Doris）；Redis 与
+    Elasticsearch 卡片展开后显示对应提示，查询/操作请用 MCP 工具（`redis_command` / `redis_eval` /
+    `es_search` / `es_request`）。
 
 ## Agent 接入（MCP）
 
@@ -170,20 +174,26 @@ printf '%s\n' \
   | "$HOME/Library/Application Support/winc/plugins/javamgr/bin/macos/javamgr" --mcp
 ```
 
-输出里应出现 `"name":"javamgr"` 与 `"tools":[...]`（19 个）；stdin 关闭后进程立即干净退出。
+输出里应出现 `"name":"javamgr"` 与 `"tools":[...]`（33 个）；stdin 关闭后进程立即干净退出。
 端到端回归可跑 `python3 -I scripts/mcp_smoke.py plugin/bin/macos/javamgr`。
 
-19 个工具：`list_projects` / `start_project` / `stop_project` / `restart_project` /
-`start_all_projects` / `stop_all_projects` / `list_jdks` / `create_project` / `build_project` /
-`run_tests` / `update_project`（部分更新，缺省沿用现值）/ `delete_project`（运行中须 `confirm=true`）/
-`read_logs`（级别、关键字、行数）/ `scan_jars`（递归目录），以及 5 个数据库工具：
+33 个工具分五组：
+
+- **项目与进程（12）**：`list_projects`（含端口 / 测试状态 / 最近测试时间）/ `create_project` /
+  `update_project` / `delete_project` / `start_project` / `stop_project` / `restart_project` /
+  `start_all_projects` / `stop_all_projects` / `build_project` / `run_tests` / `scan_jars`
+- **日志与观测（5）**：`read_logs` / `wait_project` / `health_check` / `get_test_report` / `get_audit_log`
+- **JVM 诊断（5）**：`jvm_info` / `thread_dump` / `heap_histo` / `diagnose` / `list_java_processes`
+- **数据库与中间件（10）**：`db_list` / `db_test` / `db_query` / `db_add` / `db_remove` /
+  `db_version` / `redis_command` / `redis_eval` / `es_search` / `es_request`
+- **环境（1）**：`list_jdks`
 
 - `build_project`：编译/构建项目（`mvn <构建参数>`，输出并入项目日志）。参数 `project` 必填；`buildArgs`
   （或别名 `args`）指定本次构建参数，缺省使用项目 `build_args`（项目为空时回落全局构建参数
   `clean package -DskipTests`）；显式空/空白参数报错。与 `run_tests`、面板「构建」按钮共用互斥
   （同一项目同时只运行一个 Maven 进程，构建/测试互斥）；成功返回 `started` / `buildArgs` /
   `state`（`building`），并写 `mcp-signal.json`（`kind: "build"`）让面板自动切换到该项目的
-  **启动日志视图**；构建输出用 `read_logs` 轮询。
+  **启动日志视图**；构建输出用 `read_logs` / `wait_project` 轮询或等待。
 
 - `run_tests`：运行单元测试（`mvn <测试参数>`）。测试配置直接由本次调用的 `testArgs`（或 `args`）
   决定（缺省 `test`），**不读取面板手动设置**且不影响面板「测试」按钮；成功启动后返回
@@ -196,20 +206,117 @@ printf '%s\n' \
   「启动日志 / 测试日志」按钮可随时切换双视图（头部显示状态、来源、mvn 参数与 runId；
   清空 / 打开日志文件按当前视图作用于对应文件）。
 
-- `db_list`：列出当前可用数据库配置（id、名称、引擎、host、端口、用户、库名、SSH 隧道或普通代理
-  摘要，`hasPassword` 仅表示是否设置密码，不回显密码）。
+- `read_logs`：读取项目日志（逐行流式扫描，不再把整个 10 MiB 文件读进内存）。参数 `source`
+  为 `runtime`（默认，`logs/<id>.log`，含启动/构建/测试输出）或 `test`（仅测试日志
+  `logs/<id>.test.log`）；`level`（INFO/WARN/ERROR）、`keyword` 过滤；`lines` 默认 100、最大 1000。
+  传 `sinceSeq` 从指定行号增量拉取（返回 `totalLines` / `nextSeq`，Agent 可凭游标只读新增行，
+  不必重复读同一批）。文件缺失时 `missing=true`（运行日志回退内存缓冲，测试日志附 `note`）。
+
+- `wait_project`：替代反复轮询的等待原语。参数 `project` 必填，可选 `logPattern`（日志出现该子串，
+  忽略大小写）、`port`（TCP 可连接）、`untilExit`（等进程退出，如测试/构建结束）、
+  `timeoutSeconds`（默认 30，最大 120）。默认按配置端口或实际监听端口等待；返回 `ok` / `matched` /
+  `timedOut` / `elapsedMs` / `state` / `pid` / `alive` / `ports` / `configuredPort` / 日志尾部 `tail`。
+
+- `health_check`：探测项目是否真的可用——进程存活、监听/配置端口可连；传 `httpPath`（如
+  `/actuator/health`）时再对自动探测到的端口发一次 HTTP GET，返回状态码与耗时；`expectStatus`
+  指定期望状态码（缺省 2xx/3xx 成功），`timeoutMs` 默认 3000、最大 10000。返回 `healthy` 与各项明细。
+
+- `get_test_report`：取单元测试结果——`tests/<id>.json`（状态/退出码/耗时/runId/mvn 参数）+
+  解析 `target/surefire-reports/TEST-*.xml`：汇总 `tests` / `failures` / `errors` / `skipped` /
+  `timeSeconds`，并列出失败/错误用例的类名、方法名、断言消息、异常类型（最多 100 条，附总数）。
+
+- `get_audit_log`：读取 MCP 调用审计（`<数据目录>/mcp-audit.jsonl`）：时间、客户端
+  （`clientInfo.name/version`）、工具名、脱敏参数、成败、耗时与错误信息；`limit` 默认 50、最大 500，
+  `tool` 过滤工具名。
+
+- `db_list`：列出当前可用数据库配置（id、名称、引擎 `kind`（mysql/postgres/doris/redis/es）与
+  `kindLabel`、host、端口、用户、库名、`hasPassword`（仅是否设置，不回显密码）、SSH 隧道或普通代理
+  摘要）。
 - `db_test`：测试指定数据库连接（参数 `database` 名称或 id），返回 `ok` / `route`
   （`direct` / `ssh` / `proxy`）/ `routeLabel` / `elapsedMs` 与逐段 `steps`（每步 `name` /
-  `ok` / `detail`）。
+  `ok` / `detail`）。Redis 走 `PING` + `INFO server`、ES 走 `GET /` 探测版本，两者都可经 SSH 隧道
+  或普通代理。
 - `db_query`：执行任意数据库命令及多语句脚本。参数 `database`（名称或 id）必填，命令文本可传
-  `sql`、`command` 或 `script` 任一字段（按此顺序取第一个非空值）。PostgreSQL 走 `simple_query`
-  支持多语句与 `$$` 函数体；MySQL 开启多语句遍历结果集。单语句兼容原返回字段（`columns` / `rows` /
-  `affected` / `truncated`），多结果时额外返回 `statementCount` 与 `results` 数组（每个结果集含
-  `index` / `columns` / `rows` / `affected` / `truncated`，每集最多 100 行），并返回 `viaProxy`
-  标识是否经普通代理。
-- `db_add` / `db_remove`：新增（支持 `kind: mysql|postgres`、`jump` SSH 隧道或 `proxy`
-  普通代理 `socks5|http`，两者互斥；`port`/`jumpPort`/`toPort` 须为 1–65535 整数）与删除数据库配置
-  （与 `db_test`/`db_query` 共用解析规则：id、精确名、忽略大小写/唯一前缀；同名配置报歧义）。
+  `sql`、`command` 或 `script` 任一字段（按此顺序取第一个非空值）。MySQL/PostgreSQL/Doris 走 SQL：
+  PostgreSQL 支持多语句与 `$$` 函数体，MySQL 开启多语句遍历结果集。单语句兼容原返回字段
+  （`columns` / `rows` / `affected` / `truncated`），并返回 `engine`；多结果时额外返回
+  `statementCount` 与 `results` 数组（每个结果集含 `index` / `columns` / `rows` / `affected` /
+  `truncated`，每集最多 100 行），并返回 `viaTunnel` / `viaProxy` 标识链路。Redis 配置下 `db_query`
+  把命令文本按空格拆分后当一条 Redis 命令执行（FLUSHALL/SHUTDOWN/CONFIG SET 等破坏性命令须
+  `confirm=true`）；ES 配置返回指引，改用 `es_search` / `es_request`。
+- `db_add` / `db_remove`：新增（`kind` 支持 `mysql`（默认）/ `postgres` / `doris` / `redis` / `es`，
+  接受 `pg`、`pgsql`、`apache-doris`、`dorisdb`、`elasticsearch` 别名；缺省端口
+  3306/5432/9030/6379/9200；`jump` SSH 隧道或 `proxy` 普通代理 `socks5|http`，两者互斥；
+  `port`/`jumpPort`/`toPort` 须为 1–65535 整数；mysql/postgres/doris 必须带 `user`，
+  redis（ACL）/ es（匿名或 Basic）可留空；Redis 的 `database` 填数字库号 0–15，ES 的 `database`
+  可填默认索引）与删除数据库配置（与 `db_test`/`db_query` 共用解析规则：id、精确名、忽略大小写/
+  唯一前缀；同名配置报歧义）。
+- `db_version`：任一数据库配置的服务端版本——MySQL/Doris 用 `SELECT VERSION()`、PostgreSQL 用
+  `version()`；Redis 用 `INFO server`（version/mode/os/archBits/tcpPort/uptimeSeconds/dbSize/role/
+  connectedSlaves/keyspace）；Elasticsearch 用 `GET /`（version/luceneVersion/buildFlavor/clusterName/
+  clusterUuid/nodeName/tagline）。经 SSH 隧道/代理时附 `viaTunnel` / `viaProxy`。
+- `redis_command`：在 Redis 配置上执行一条命令（`command` 传命令行字符串，支持双引号，如
+  `HGETALL cfg`；或 `args` 传字符串数组，优先）。返回解析后的 JSON 结果；破坏性命令
+  （FLUSHALL/FLUSHDB/SHUTDOWN/DEBUG/SLAVEOF/REPLICAOF/SWAPDB/MONITOR/MIGRATE/RESET、
+  CONFIG SET/RESETSTAT/REWRITE、SCRIPT FLUSH、CLIENT KILL、ACL SETUSER/DELUSER 等）必须
+  `confirm=true`。
+- `redis_eval`：在 Redis 配置上执行 Lua 脚本（`script` 走 EVAL；传 `sha` 走 EVALSHA）；`keys` /
+  `args` 字符串数组自动拼成 `numkeys` 与 ARGV。
+- `es_search`：在 ES 配置上检索（`POST /{index}/_search`）。`index` 可省（用配置的默认索引或全部
+  索引，支持 `logs-*`、`a,b` 表达式）；`body` 传完整请求体（JSON 字符串，优先），或 `query`
+  （query 对象 JSON）或 `queryString`（Lucene 查询串，如 `level:ERROR AND service:pay`）；
+  `size` 默认 10、最大 200，`from` 默认 0、最大 100000。
+- `es_request`：对 ES 发任意 HTTP 请求（GET/POST/PUT/DELETE/HEAD/PATCH），如 `GET /_cat/indices?format=json`、
+  `GET /{index}/_mapping`、`GET /{index}/_count`；返回 HTTP 状态与响应体（JSON 自动解析）。
+  方法、路径均做校验（路径须以 `/` 开头，禁止空白与 `#`）。
+
+### 日志拦截（参考 openidea 的进程输出管线）
+
+javamgr 的实时日志来自子进程 **stdout / stderr 管道捕获**（与 IDE 的运行面板同源），不是去 tail
+Spring Boot 的日志文件。`javamgr/src/logpipe.rs` 按 openidea `crates/ide-run/src/process.rs` 的
+思路重写了这条管线：独立读取线程以 16 KiB 块从管道读取字节 → 有界队列（64 块，约 1 MiB，
+写满即对读取端形成背压，避免日志洪峰撑爆内存）→ 单泵线程按行切分、逐行解码（`logbuf::decode_line`
+先试 UTF-8，失败回退 GBK，跨块半个汉字会拼完整）→ 写入项目日志缓冲并落盘；单行上限 64 KiB，超长
+截断并附 ` …[单行超 64KB 已截断]`；进程退出后先排空管线（最多等 500 ms）再发 `Exited`，不会丢
+退出前最后几行。
+
+**为什么还保留 `logs/` 落盘与页面「日志路径」配置**：实时管道解决的是「进程活着时立刻看到」，
+落盘解决的是「记下来能回查」——两者不重复：
+
+1. **退出后 / 跨会话回看**：进程退出、MCP 会话结束或面板重开后，内存缓冲（每项目 2000 行）已清空，
+   只有 `logs/<id>.log` 还能读；`read_logs` 的过滤/游标扫描也以文件为准。
+2. **接管（adopted）进程**：javamgr 重启后按 `runs/<id>.json` 重识别上次启动的 java 进程，管道由
+   原会话持有、无法重挂，这类进程没有实时增量，历史日志只能从文件看。
+3. **测试日志**：`logs/<id>.test.log` 是独立文件，测试日志视图与「打开日志文件」都按它工作。
+4. **全量而不只是尾部**：内存缓冲只留最近 2000 行，文件保留本次运行全部输出（10 MiB 轮转、保留
+   2 份），「打开日志文件」可在编辑器里查全文。
+5. **可配置落盘位置**：`config.json` 的 `logDir`（顶部「日志路径」输入框）让重定向/共享盘/清理策略
+   由用户决定；「日志路径」不是必需项，默认 `logs`（数据目录下）即可用。
+
+### 审计日志
+
+每次 `tools/call` 结束后追加一行 JSON 到 `<数据目录>/mcp-audit.jsonl`：`ts` / `client`
+（`clientInfo.name/version`）/ `tool` / `ok` / `durationMs` / `args` / `error`（失败时）。`args` 脱敏：
+键名含 `pass` / `secret` / `token` 的值替换为 `***`，`proxy` 串里的密码打码，超 2000 字符的字符串
+只留头尾。审计写失败不影响工具结果；文件超过 5 MiB 轮转为 `mcp-audit.1.jsonl`；用 `get_audit_log`
+查询最近记录（`limit` 默认 50、最大 500，`tool` 过滤）。
+
+### JVM 诊断（不新增运行时依赖）
+
+全部通过外部短命进程采集（`jstat` / `jcmd`，从项目绑定的 JDK 或 `JAVA_HOME` / `PATH` 查找，缺工具
+时明确报「JRE 缺工具」），javamgr 自身只在采集期间持有 KB 级缓冲区，采集后进程即退出：
+
+- `jvm_info`：`jstat -gcutil`（不触发 GC、不 STW）+ `jcmd VM.flags` / `VM.version`，返回 Java 版本、
+  VM 参数、最大堆（解析 `-XX:MaxHeapSize=`）与各代使用率/GC 次数与累计耗时。JRE 缺 `jcmd` 时退回
+  `jstat` 结果并给出 `gcNote`。
+- `thread_dump`：`jcmd <pid> Thread.print -l`（8 秒超时、4 MiB 上限）。返回线程总数、按状态统计、
+  死锁检测与死锁链；默认只列 BLOCKED 线程与名称命中 `filter` 的线程（`all=true` 给全部），
+  `maxThreads` 默认 40（最大 200）、`maxFrames` 默认 30（最大 100）。
+- `heap_histo`：`jcmd <pid> GC.class_histogram`（20 秒超时），按字节降序的类直方图 Top N（`top`
+  默认 20、最大 200）。**会先触发一次 Full GC（STW）**，必须传 `confirm=true` 才会执行。
+- `diagnose`：一键取现场——`jvm_info` + 线程摘要（含死锁/阻塞）+ 最近 30 条 ERROR 日志 + 监听端口。
+- `list_java_processes`：`jcmd -l` 列出本机全部 Java 进程（PID、主类/jar、是否由 javamgr 管理及
+  项目名、监听端口），用于定位端口占用和残留进程。
 
 **MCP 稳定性约定**：
 - `projects.json` / `databases.json` 损坏时对应工具返回错误（原文件已备份为 `*.corrupt`），不再静默返回空列表；
@@ -217,7 +324,8 @@ printf '%s\n' \
 - 项目/数据库重名按名称操作会报「匹配到多个」并列出候选，请改用 id；资源参数自动去首尾空白；
 - 可选参数类型错误（如 `jvmArgs: 123`、`lines: "5"`、`level: "DEBUG"`）直接报错；`update_project` 传空串可清空对应字段；
 - `create_project` 校验 `jar` 为文件、`jdk` 包含 `bin/java`；`start_project` / `restart_project` 启动前校验 jar 存在；
-- `list_projects` 含 `buildArgs`；`db_list` 含 `hasPassword`；`start_all_projects` 返回 `failed` / `skipped`（非空时）；`scan_jars` 返回 `count` / `truncated`（上限 500）。
+- `list_projects` 含 `buildArgs`、`port` / `ports` / `configuredPort` 与 `testStatus` / `testExitCode` / `lastTestAt`；`db_list` 含 `hasPassword`、`kind`、`kindLabel`；`start_all_projects` 返回 `failed` / `skipped`（非空时）；`scan_jars` 返回 `count` / `truncated`（上限 500）；
+- `read_logs` 支持 `source=test` 与 `sinceSeq` 游标（非法 `source` / 非整数 `sinceSeq` 报错）；`wait_project` 超时返回 `ok=false, timedOut=true` 而非报错；`heap_histo` 未带 `confirm=true` 报错并说明会触发 Full GC；Redis 破坏性命令（`redis_command` / `db_query` 的 Redis 分支）未带 `confirm=true` 报错；`jvm_info` / `thread_dump` / `heap_histo` / `diagnose` 要求项目正在运行，否则报「项目未运行」；`es_search` 的 `query` / `body` 非法 JSON 报错；`db_add` 的 Redis/ES 允许 `user` 留空、缺 `user` 的 SQL 引擎报「缺少参数 user」。
 
 启动参数分两段：**JVM 参数**（`-Xmx512m -Dfoo=bar`，`create_project`/`update_project` 的
 `jvmArgs`，拼在 `-jar` 之前）与**程序参数**（`programArgs`，拼在 `-jar xxx.jar` 之后）。
@@ -275,14 +383,14 @@ code signature 失败（`CODESIGNING / Invalid Page`）会把进程 SIGKILL，�
 | 构建参数 | 项目未自定义构建参数时传给 mvn，默认 `clean package -DskipTests` |
 | 测试参数 | 面板「测试」按钮传给 mvn 的参数，默认 `test`（MCP `run_tests` 改用调用传入的 `testArgs`，不读此项） |
 
-## 已知限制（v0.1.0）
+## 已知限制（v0.3.0）
 
 1. 接管（重识别）的进程不捕获日志增量：stdout 管道由启动它的会话持有，管道无法重挂
    （javamgr 已知限制同款）；历史日志已落盘可查，重启进程后恢复捕获。
-2. 日志区为尾部视图（最近约 1800 字符），全文请用「打开日志文件」在编辑器中查看。
+2. 日志区读取内存缓冲（每项目最多 2000 行）；更早的历史输出请用 MCP `read_logs`（按游标扫描落盘文件）或「打开日志文件」在编辑器中查看全文。
 3. 数据目录：macOS `~/Library/Application Support/winc-javamgr`，Windows `%APPDATA%\winc-javamgr`，
    Linux `~/.local/share/winc-javamgr`（`projects.json` + `databases.json` + `config.json` +
-   日志目录，默认 `logs/` + `runs/`）。
+   日志目录（默认 `logs/`）+ `runs/` + `tests/` + MCP 审计 `mcp-audit.jsonl`）。
 4. 接管判活在 Windows 上保守视为存活（不误删记录、不重复启动），停止走面板显式操作。
 5. 面板节点数受 Winc 页面上限约束；项目数很大时建议分批管理。
 6. 页面加宽（`winc/render` 的 `width: "wide"`）在原版 Winc 0.4.0 受 `MAX_WIDTH` 限制，需运行
@@ -297,6 +405,12 @@ javamgr/          Rust 主进程 crate
   src/jdk.rs        JDK 扫描（release 文件解析版本）
   src/procman.rs    子进程启动 / 进程组 / 杀树 / 宽限与强杀
   src/logbuf.rs     日志缓冲：级别解析、GBK 回退解码、落盘轮转
+  src/logpipe.rs    日志拦截管线：stdout/stderr 字节流 + 有界队列背压 + 逐行解码（参考 openidea）
+  src/jvmdiag.rs    JVM 诊断：jstat/jcmd 采集（超时强杀、有界捕获）与解析
+  src/redis.rs      Redis RESP2 客户端（握手/命令/版本探测）
+  src/es.rs         Elasticsearch HTTP/1.1 客户端（Basic 认证/chunked/检索与版本探测）
+  src/testreport.rs Surefire XML 解析与测试报告汇总
+  src/audit.rs      MCP 调用审计（JSONL、脱敏、轮转）
   src/page.rs       面板节点树构造
   src/main.rs       事件循环与全部操作
 plugin/           可安装的插件目录（含编译产物）

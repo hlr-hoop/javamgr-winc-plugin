@@ -40,7 +40,7 @@ output, a 5-second grace period does. Starting an already-running project is a n
 - The page has two tabs: **Java 管理** and **数据库配置**. The database tab shows only DB connection
   profiles (passwords masked, no Java fields) with manual add/edit forms persisted to `databases.json`.
 - Database tab search & type filter: a search box (profile name / host IP / port / username, fuzzy
-  match), a type dropdown (全部 / mysql / postgres), **查询** and **清空筛选** buttons. Typing only
+  match), a type dropdown (全部 / mysql / postgres / doris / redis / es), **查询** and **清空筛选** buttons. Typing only
   edits the draft; **Enter** or 查询 applies it; the type dropdown filters immediately and combines
   with the keyword. A summary line shows `显示 X / N 个数据库配置（类型：…）` when filtering, an empty
   state appears when nothing matches, and 清空筛选 resets keyword, applied term and type.
@@ -55,9 +55,33 @@ output, a 5-second grace period does. Starting an already-running project is a n
   removed as soon as the tunnel is up or times out); the jump port is passed with `ssh -p`.
 - The query box appears **only after clicking “选择并查询”** on a profile, and supports multi-statement
   scripts with per-statement results.
-- MCP (`--mcp`, 19 tools) includes `db_list` (list available databases, no passwords), `db_test`
-  (test a connection), `db_query` (any SQL command or script via `sql` / `command` / `script`),
-  plus `db_add` (SSH tunnel or `proxy`) and `db_remove`.
+- Database engines: `mysql` / `postgres` / `doris` / `redis` / `es` (Elasticsearch), default ports
+  3306 / 5432 / 9030 / 6379 / 9200. Redis and ES allow an empty username; both support SSH tunnels
+  and SOCKS5 / HTTP proxies like the SQL engines.
+- MCP (`--mcp`, 33 tools):
+  - project & process (12): `list_projects`, `create_project`, `update_project`, `delete_project`,
+    `start_project`, `stop_project`, `restart_project`, `start_all_projects`, `stop_all_projects`,
+    `build_project`, `run_tests`, `scan_jars`
+  - logs & observability (5): `read_logs` (streamed line scan, `source: runtime|test`, `sinceSeq`
+    cursor returning `nextSeq` / `totalLines`), `wait_project` (log pattern / port / exit, up to
+    120 s), `health_check` (process + port + optional HTTP probe), `get_test_report` (`tests/<id>.json`
+    + Surefire XML failed cases), `get_audit_log` (`mcp-audit.jsonl`, redacted args)
+  - JVM diagnostics (5): `jvm_info` (jstat -gcutil + `jcmd VM.flags`), `thread_dump`
+    (`Thread.print -l`, deadlock detection, BLOCKED/filter), `heap_histo` (`GC.class_histogram`,
+    requires `confirm=true` — triggers a Full GC), `diagnose` (one-shot snapshot), `list_java_processes`
+    (`jcmd -l`)
+  - databases & middleware (10): `db_list`, `db_test`, `db_query` (SQL script; on Redis runs one
+    command; on ES points to `es_search` / `es_request`), `db_add` (5 engines; SSH tunnel or
+    `proxy`), `db_remove`, `db_version`, `redis_command` (RESP2; destructive commands need
+    `confirm=true`), `redis_eval` (EVAL / EVALSHA), `es_search` (query / queryString / body),
+    `es_request` (any HTTP path/method)
+  - environment (1): `list_jdks`
+- Every MCP call appends a redacted JSONL record (time, client, tool, args with passwords replaced
+  by `***`, ok, duration, error) to `<data dir>/mcp-audit.jsonl` (rotates at 5 MiB).
+- Live logs are captured from the child process stdout/stderr pipes (byte stream → bounded queue
+  back-pressure → line pump, 64 KiB per-line cap, 500 ms drain on exit) while `logs/<id>.log` is
+  still persisted for post-exit / cross-session reads, adopted processes (pipes cannot be
+  reattached), the separate test log and `read_logs` / open-file views.
 - MCP-triggered actions switch the panel automatically: `start_project` opens that project's runtime
   log view, `build_project` runs `mvn <buildArgs>` (default project `build_args` or the global build
   setting) and opens the runtime log view, and `run_tests` opens the test-log view for that run
@@ -95,7 +119,7 @@ installed plugin: `~/Library/Application Support/winc/plugins/javamgr/bin/macos/
   environment (`JAVA_HOME`, `PATH`), or from a project's `jdk` field passed to `create_project`.
   Pass `env` in the client config if the desktop client does not inherit your shell `PATH`.
 - Self-check: pipe `initialize`, `notifications/initialized` and `tools/list` JSON-RPC lines into
-  `<binary> --mcp`; expect `serverInfo.name = "javamgr"` and 19 tools, then the process exits when
+  `<binary> --mcp`; expect `serverInfo.name = "javamgr"` and 33 tools, then the process exits when
   stdin closes.
 
 ## Requirements
