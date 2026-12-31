@@ -1,0 +1,16 @@
+{
+  "plugin.name": "Java 管理器",
+  "plugin.description": "在 Winc 里注册可执行 jar，进程树级启停与重启，Maven 构建，实时日志。",
+  "setting.defaultJdk.title": "默认 JDK",
+  "setting.defaultJdk.description": "项目未绑定 JDK 时使用的 JDK home 路径。留空 = JAVA_HOME，再退到 PATH 上的 java。",
+  "setting.maven.title": "Maven 程序",
+  "setting.maven.description": "mvn 可执行文件的路径。留空 = PATH 上的 mvn。",
+  "setting.buildArgs.title": "构建参数",
+  "setting.buildArgs.description": "项目没有自己的构建参数时传给 mvn 的参数。",
+  "page.panel.title": "Java 管理器",
+  "page.editor.title": "Java 管理器（编辑区）",
+  "button.panel.title": "打开 Java 管理器",
+  "button.editor.title": "放大 Java 管理器到编辑区",
+  "setting.testArgs.title": "测试参数",
+  "setting.testArgs.description": "面板「测试」按钮传给 mvn 的参数（默认 test）；MCP 的 run_tests 工具改用调用时传入的 testArgs（缺省 test），不读取此项。"
+}

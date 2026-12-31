@@ -1,0 +1,16 @@
+{
+  "plugin.name": "Java Manager",
+  "plugin.description": "Register runnable jars, start/stop/restart with process-tree control, Maven builds, and live logs — all inside Winc.",
+  "setting.defaultJdk.title": "Default JDK",
+  "setting.defaultJdk.description": "Path to the JDK home used when a project has no JDK bound. Empty = JAVA_HOME, or the java on PATH.",
+  "setting.maven.title": "Maven program",
+  "setting.maven.description": "Path to the mvn executable. Empty = mvn on PATH.",
+  "setting.buildArgs.title": "Build arguments",
+  "setting.buildArgs.description": "Arguments passed to mvn when a project has no build arguments of its own.",
+  "page.panel.title": "Java Manager",
+  "page.editor.title": "Java Manager (Editor)",
+  "button.panel.title": "Open Java Manager",
+  "button.editor.title": "Open Java Manager in Editor Area",
+  "setting.testArgs.title": "Test arguments",
+  "setting.testArgs.description": "Arguments passed to mvn by the panel's Test button (default: test). The MCP run_tests tool uses its own testArgs argument (default: test) and ignores this setting."
+}

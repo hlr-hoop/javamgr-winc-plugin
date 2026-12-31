@@ -1,0 +1,114 @@
+# Java Manager (javamgr for Winc)
+
+A code plugin for the [Winc](https://winc.si) editor: register runnable jars and manage them —
+start / stop / restart with process-tree control, Maven builds, live logs — from a panel page.
+The main process is written in **Rust** and ships as a single binary with no runtime dependency
+(no Python, no Node).
+
+## Usage
+
+1. Winc → **Settings › Plugins › Add Plugin** → select the `plugin/` folder.
+2. Approve the code-plugin activation and the "run any program" permission
+   (the plugin launches `java` and `mvn`).
+3. Open the page from the "Java Manager" tab-bar button.
+4. Click **Register jar**, pick one or more executable jars, then **Start**.
+
+Starting a project runs `java -jar <file>` with the working directory set to the jar's folder —
+the same as `cd`-ing there first. The first line of output marks the process RUNNING; with no
+output, a 5-second grace period does. Starting an already-running project is a no-op.
+
+## Buttons
+
+| Button | Action |
+| --- | --- |
+| 注册 jar / Register jar | File dialog (multi-select) → register deduplicated projects |
+| 启动 / 停止 / 重启 | Start (idempotent), stop (kills the tree), restart (atomic stop-then-start). Before every start/restart the previous runtime log (`logs/<id>.log`) is truncated to empty in place — the file is kept, and the new run writes from scratch without appending old output |
+| 构建 / Build | `mvn <args>` in the jar's folder; output joins the project log |
+| 测试 / Test | Runs `mvn <testArgs>` and automatically opens the project's log area in the **test-log view** (no extra click needed) |
+| 日志 / Log | Expand the log box (fixed `maxHeight` 420px, `anchor: "end"`): fewer than 26 physical lines are top-padded to keep the height, more than 26 lines are all kept and scrolled inside the box (the host consumes wheel events in inner scroll containers first, so scrolling the log never moves the outer editor). Level filter, keyword search with highlighted matches, match navigation. Each card also shows its port: live listening port(s) while running, otherwise the port from start args (`-Dserver.port=`, `--server.port=`, `--port`), or `端口 —` |
+| 测试日志 / Test log | Switch the log area to the latest unit-test view (header shows status, source MCP/panel, mvn args and run id; body reads `logs/<id>.test.log`). The log toolbar has 启动日志 / 测试日志 view buttons; clear / open-file act on the active view |
+| 放大 / 还原 | Switch the log into a full-page modal card (grows to the page height, 540px fallback). The modal shows **all** filtered log lines with **no leading blank padding** (so no empty area above the content) and scrolls inside its own box. Long lines **wrap automatically** (continuation lines start with `  ↩ `; the usable column count is derived from the panel width reported by Winc, calibrated at 6.93 logical px per monospace cell — about 157 columns in the full-page modal and 72 columns in the two-column project card at a 1142px panel, with CJK/wide characters counted as 2 columns; continuation content reserves the 4 columns of the prefix), so lines wrap only when they exceed the actual boundary, nothing is clipped and no horizontal scrollbar appears. With a keyword, the view becomes a one-screen window centred on the current match; **上一个 / 下一个** buttons step through matches (wrapping around) with a `▶ ` marker and a `第 i / n 个匹配 · 窗口 a–b 行` header. Press **Esc** to restore. Project cards are laid out 2 per row (`grow`) |
+| 搜索卡片 / Search | The search box under the Java toolbar has a **查询** button (or press **Enter** in the box): typing only edits the draft; clicking 查询 / pressing Enter applies it. Filters cards by project name (case-insensitive subsequence), PID, and port (live listening port or configured port; numbers match as substrings); space-separated terms combine. **清空搜索** clears the filter; an empty state is shown when nothing matches; select-all and batch start/stop only act on visible cards; MCP-triggered view switches clear the search |
+| 停止日志刷新 / 实时刷新日志 | Freeze the on-screen log view (buffer & disk keep recording) and resume live refresh |
+| 日志路径 / 保存路径 / 恢复默认 logs | Configure the log directory (default `logs` under the data directory, persisted to `config.json`) |
+| 关闭编辑区面板 | Close the `editor` page tab (open it with `ctrl+alt+shift+j` or the command palette) |
+| JDK | Pick a JDK for the project from a scanned list |
+| 删除 / Remove | Type the project name to confirm |
+
+## Database Tab & MCP
+
+- The page has two tabs: **Java 管理** and **数据库配置**. The database tab shows only DB connection
+  profiles (passwords masked, no Java fields) with manual add/edit forms persisted to `databases.json`.
+- Database tab search & type filter: a search box (profile name / host IP / port / username, fuzzy
+  match), a type dropdown (全部 / mysql / postgres), **查询** and **清空筛选** buttons. Typing only
+  edits the draft; **Enter** or 查询 applies it; the type dropdown filters immediately and combines
+  with the keyword. A summary line shows `显示 X / N 个数据库配置（类型：…）` when filtering, an empty
+  state appears when nothing matches, and 清空筛选 resets keyword, applied term and type.
+- Password fields (database and proxy) have a **显示 / 隐藏** button to reveal the entered password as
+  plain text and mask it again.
+- Each profile and the edit form offer **测试连接 (Test connection)**, which probes the SSH tunnel or
+  plain proxy (SOCKS5 / HTTP CONNECT) and the database itself, reporting per-step results and timing.
+  A plain proxy (SOCKS5 or HTTP CONNECT, optional username/password) can be used instead of an SSH tunnel.
+- SSH tunnel supports an optional jump-host password (`Tunnel.password`, editable in the form with a
+  显示 / 隐藏 toggle, or `jumpPassword` in `db_add`). When no usable key is present, the password is
+  handed to `ssh` through a temporary `SSH_ASKPASS` script (mode 0700, never contains the plaintext,
+  removed as soon as the tunnel is up or times out); the jump port is passed with `ssh -p`.
+- The query box appears **only after clicking “选择并查询”** on a profile, and supports multi-statement
+  scripts with per-statement results.
+- MCP (`--mcp`, 19 tools) includes `db_list` (list available databases, no passwords), `db_test`
+  (test a connection), `db_query` (any SQL command or script via `sql` / `command` / `script`),
+  plus `db_add` (SSH tunnel or `proxy`) and `db_remove`.
+- MCP-triggered actions switch the panel automatically: `start_project` opens that project's runtime
+  log view, `build_project` runs `mvn <buildArgs>` (default project `build_args` or the global build
+  setting) and opens the runtime log view, and `run_tests` opens the test-log view for that run
+  (via `mcp-signal.json`). `build_project` shares the single-Maven-per-project lock with `run_tests`
+  and the panel build button. MCP
+  `run_tests` uses its own `testArgs` / `args` argument (default `test`) instead of the panel's
+  `testArgs` setting; repeated triggers reuse the running test (`alreadyRunning=true`); failures
+  write no UI signal and leave no run record.
+
+## MCP configuration
+
+The MCP server is the same plugin binary started with `--mcp`; there is nothing to configure inside
+Winc. Register it as a stdio server in any MCP client, using an **absolute** binary path (for the
+installed plugin: `~/Library/Application Support/winc/plugins/javamgr/bin/macos/javamgr`, or
+`<Winc data dir>\plugins\javamgr\bin\windows\javamgr.exe` on Windows):
+
+```json
+{
+  "mcpServers": {
+    "javamgr": {
+      "command": "/Users/<you>/Library/Application Support/winc/plugins/javamgr/bin/macos/javamgr",
+      "args": ["--mcp"],
+      "env": {
+        "JAVA_HOME": "/Library/Java/JavaVirtualMachines/temurin-8.jdk/Contents/Home",
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+      }
+    }
+  }
+}
+```
+
+- Claude Code: `claude mcp add javamgr -- "$HOME/Library/Application Support/winc/plugins/javamgr/bin/macos/javamgr" --mcp` (add `-e KEY=value` for env vars).
+- The MCP process does not go through Winc's `initialize`, so it does not receive the panel's
+  `defaultJdk` / `maven` / `buildArgs` settings: `java` and `mvn` come from the MCP process
+  environment (`JAVA_HOME`, `PATH`), or from a project's `jdk` field passed to `create_project`.
+  Pass `env` in the client config if the desktop client does not inherit your shell `PATH`.
+- Self-check: pipe `initialize`, `notifications/initialized` and `tools/list` JSON-RPC lines into
+  `<binary> --mcp`; expect `serverInfo.name = "javamgr"` and 19 tools, then the process exits when
+  stdin closes.
+
+## Requirements
+
+- Winc ≥ 0.3.1000
+- A JDK on `JAVA_HOME`, the default-JDK setting, or `PATH` (to start jars)
+- `mvn` on `PATH` or configured (only for builds)
+
+## Packaging
+
+The manifest declares per-platform binaries under `bin/<platform>/`; build the crate in
+`javamgr/` with `cargo build --release` for each platform you need.
+
+## Platforms
+
+macOS, Linux, Windows

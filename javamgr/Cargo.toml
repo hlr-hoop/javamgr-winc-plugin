@@ -1,0 +1,27 @@
+[package]
+name = "winc-javamgr"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "javamgr as a Winc editor plugin: Java process manager main process written in Rust"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+mysql = "26"
+postgres = { version = "0.19", features = ["with-time-0_3", "with-serde_json-1", "with-uuid-1"] }
+time = "0.3"
+uuid = "1"
+rust_decimal = { version = "1", features = ["db-postgres"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
