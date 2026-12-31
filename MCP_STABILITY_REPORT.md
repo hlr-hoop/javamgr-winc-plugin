@@ -7,11 +7,12 @@
 >   `redis_command` / `redis_eval` / `es_search` / `es_request`）；`initialize` 的 `serverInfo.version`
 >   同步为 `0.3.0`（`plugin.json` 同版本）。下方 0.2.0 明细保留为历史基线。
 > - 0.3.0 回归结果：`scripts/mcp_stability.py` 20 个套件 **259 场景全部 PASS**（release 二进制
->   `javamgr/target/release/winc-javamgr`）；`cargo test` **99 passed**；另由端到端脚本验证
+>   `javamgr/target/release/winc-javamgr`）；`cargo test` **100 passed**；`scripts/mcp_tools_e2e.py` **118/118 PASS**（33 个工具逐项真实调用）；另由端到端脚本验证
 >   Redis / Elasticsearch（本地假 RESP2 / HTTP 服务端：AUTH+SELECT、Basic 认证、检索请求体、
 >   服务端错误透出、非法参数拒绝）与审计日志（条数、按工具过滤、密码替换为 `***`、客户端标识）
 >   全部通过。
-> - 面板（A 方案，不改 MCP 协议）：工具栏「日志设置」折叠卡片（「保存日志文件到磁盘」开关写入 `config.json` 的 `persistLogs`，关闭后不落盘、打开日志置灰；日志目录输入与保存/恢复按钮同卡片内）；新增第三个 Tab「MCP 审计」（表格展示最近 100 条调用记录，带刷新 / 打开审计文件）。`cargo test` 已覆盖（99 passed）。
+> - 面板（A 方案，不改 MCP 协议）：工具栏「日志设置」折叠卡片（「保存日志文件到磁盘」开关写入 `config.json` 的 `persistLogs`，关闭后不落盘、打开日志置灰；日志目录输入与保存/恢复按钮同卡片内）；新增第三个 Tab「MCP 审计」（表格展示最近 100 条调用记录，带刷新 / 打开审计文件）。`cargo test` 已覆盖（100 passed）。
+> - 全工具端到端复测：首次跑 `scripts/mcp_tools_e2e.py` 为 107/116，暴露出两个真实缺陷并已修复——① MCP 同步阻塞工具（`wait_project` 最长 120 秒）执行期间事件循环不处理 `Output` / `Exited`，导致日志不落盘、`wait_project(logPattern)` 超时、构建/测试状态不推进（修复：`App::pump_events` 在等待轮询中泵事件，消息延后按序处理）；② `wait_project(untilExit)` 在项目 java 存活时先等 java 而非构建/测试结束（修复：优先级改为 build → test → java）。修复后复测 **118/118 PASS**（含 118 项断言覆盖全部 33 工具）。
 > - 脚本更新：①「不支持的引擎」期望文案改为 `（可选 mysql / postgres / doris / redis / es）`；
 >   ② `tools/list` 期望清单扩到 33 个；③ Linux 上为子进程补齐 `XDG_DATA_HOME` 指向夹具目录
 >   （原夹具按 macOS `Library/Application Support` 写入，Linux 上 `db_list` / `db_add` /

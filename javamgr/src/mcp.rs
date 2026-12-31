@@ -1890,11 +1890,12 @@ fn wait_project_impl(
     let watch_pid = |app: &App| -> Option<u32> {
         let slot = app.slots.get(id)?;
         if until_exit {
-            slot.java
+            // 构建 / 测试进程优先：项目 java 同时在跑时，untilExit 等的是构建或测试结束。
+            slot.build
                 .as_ref()
-                .map(|java| java.pid)
+                .map(|build| build.pid)
                 .or_else(|| slot.test.as_ref().map(|test| test.pid))
-                .or_else(|| slot.build.as_ref().map(|build| build.pid))
+                .or_else(|| slot.java.as_ref().map(|java| java.pid))
         } else {
             slot.java.as_ref().map(|java| java.pid)
         }
@@ -1916,6 +1917,9 @@ fn wait_project_impl(
     let mut last_alive: Option<bool> = watch_pid(app).map(crate::procman::pid_alive);
     let mut timed_out = false;
     loop {
+        // 同步阻塞期间主循环无法处理事件：先把积压的子进程输出 / 退出事件泵掉，
+        // 保证日志落盘与槽位状态是新的，再读日志 / 判断进程存活。
+        app.pump_events();
         scan.refresh();
         let pid = watch_pid(app);
         let alive = pid.map(crate::procman::pid_alive);

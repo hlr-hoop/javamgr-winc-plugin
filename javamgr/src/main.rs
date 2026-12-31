@@ -26,7 +26,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicU64;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -290,6 +290,11 @@ pub struct App {
     log_settings_open: bool,
     /// 审计 Tab 最近一次加载的 MCP 调用记录（进入 Tab 或点刷新时读取）。
     audit_entries: Vec<Value>,
+    /// 事件接收端（由 `run_loop` 注入，测试里为 `None`）：阻塞型工具（`wait_project`）在
+    /// 等待轮询期间用它泵走积压的子进程输出 / 退出事件，避免事件循环被同步调用卡住。
+    events_rx: Option<Receiver<Event>>,
+    /// 阻塞期间收到但需延后处理的事件（MCP 新消息 / 关 stdin / Reload），回到主循环后按序处理。
+    deferred_events: std::collections::VecDeque<Event>,
     /// Java 管理 Tab 项目卡片搜索框内容（输入草稿；点「查询」或回车后生效）。
     proj_query: String,
     /// 已生效的项目卡片搜索词（按项目名 / PID / 端口模糊过滤卡片，仅影响显示）。
@@ -379,6 +384,8 @@ impl App {
             persist_logs,
             log_settings_open: false,
             audit_entries: Vec::new(),
+            events_rx: None,
+            deferred_events: std::collections::VecDeque::new(),
             proj_query: String::new(),
             proj_applied: String::new(),
             db_search: String::new(),
@@ -3494,6 +3501,52 @@ impl App {
         }
         !self.stdin_open && self.pid_owner.is_empty()
     }
+
+    /// 注入事件接收端（`run_loop` 启动后调用）。
+    fn attach_events(&mut self, rx: Receiver<Event>) {
+        self.events_rx = Some(rx);
+    }
+
+    /// 主循环取下一个事件：需要定时推进时最多等 120ms（超时视为 Tick），否则一直等。
+    fn next_event(&mut self) -> Option<Event> {
+        let rx = self.events_rx.as_ref()?;
+        if self.needs_tick() {
+            match rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(event) => Some(event),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(Event::Tick),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            rx.recv().ok()
+        }
+    }
+
+    /// 阻塞工具等待期间调用：处理事件通道里积压的 `Output` / `Exited`（子进程输出入内存并落盘、
+    /// 退出清理槽位），使 `wait_project` 能读到实时日志与最新状态；MCP 新消息、关 stdin、Reload
+    /// 等事件延后到当前请求返回后由主循环按序处理（避免在 dispatch 里同步重入）。
+    pub fn pump_events(&mut self) {
+        // 取出接收端，避免持借用调用 `self.handle`；处理完立即放回。
+        let Some(rx) = self.events_rx.take() else {
+            return;
+        };
+        loop {
+            let event = match rx.try_recv() {
+                Ok(event) => event,
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            };
+            match event {
+                Event::Output { .. } | Event::Exited { .. } => self.handle(event),
+                other => self.deferred_events.push_back(other),
+            }
+        }
+        self.events_rx = Some(rx);
+    }
+
+    /// 取出阻塞期间延后的事件（主循环优先处理）。
+    fn pop_deferred_event(&mut self) -> Option<Event> {
+        self.deferred_events.pop_front()
+    }
 }
 
 /// 构建参数的项目级覆盖逻辑（与页面显示一致）。
@@ -3871,18 +3924,18 @@ fn run_loop(headless: bool) {
 
     let mut app = App::new(out, tx, store);
     app.headless = headless;
+    app.attach_events(rx);
     loop {
-        let event = if app.needs_tick() {
-            match rx.recv_timeout(Duration::from_millis(120)) {
-                Ok(event) => event,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Event::Tick,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        // 阻塞工具（wait_project）执行期间延后的消息 / 关闭信号先按序处理。
+        if let Some(event) = app.pop_deferred_event() {
+            app.handle(event);
+            if app.done() {
+                break;
             }
-        } else {
-            match rx.recv() {
-                Ok(event) => event,
-                Err(_) => break,
-            }
+            continue;
+        }
+        let Some(event) = app.next_event() else {
+            break;
         };
         app.handle(event);
         if app.done() {
@@ -4536,6 +4589,56 @@ mod tests {
         std::fs::write(dir.join("config.json"), r#"{ "log_dir": "mylogs" }"#).unwrap();
         assert!(load_config(&dir).persist_logs, "旧配置无 persist_logs 字段按 true 兼容");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 阻塞工具等待期间的事件泵：Output 被处理（写入内存缓冲并落盘）、Exited 清理槽位，
+    /// MCP 消息 / 关 stdin 延后到当前请求结束再处理（不重入 dispatch）。
+    #[test]
+    fn pump_events_processes_output_and_defers_messages() {
+        let (mut app, _buf) = test_app_with_out();
+        app.projects.push(test_project("p1", "jar-a"));
+        app.logs.insert("p1".into(), logbuf::LogBuffer::new(2000, None));
+        app.pid_owner.insert(42, ("p1".into(), ProcKind::Java));
+        // 打开落盘：Output 应同时写入内存与日志文件。
+        app.persist_logs = true;
+        let log_dir = app.data_base().join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("p1.log");
+        app.logs.get_mut("p1").unwrap().set_file(Some(log_path.clone()));
+        let (tx, rx) = channel();
+        app.attach_events(rx);
+        tx.send(Event::Output {
+            pid: 42,
+            line: "pumped line".into(),
+            stream: logpipe::Stream::Stdout,
+        })
+        .unwrap();
+        tx.send(Event::Message(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        })))
+        .unwrap();
+        tx.send(Event::Output {
+            pid: 42,
+            line: "disk line".into(),
+            stream: logpipe::Stream::Stderr,
+        })
+        .unwrap();
+        tx.send(Event::Exited { pid: 42, code: 0 }).unwrap();
+        app.pump_events();
+        let lines = app.read_log_lines("p1", None, "", 10);
+        assert!(
+            lines.iter().any(|line| line.contains("pumped line")),
+            "Output 应已进入内存缓冲: {lines:?}"
+        );
+        assert!(!app.pid_owner.contains_key(&42), "Exited 应已清理 pid_owner");
+        assert_eq!(app.mcp_client, "", "MCP 消息不应在 pump 中处理");
+        assert_eq!(app.deferred_events.len(), 1, "MCP 消息延后");
+        assert!(matches!(app.pop_deferred_event(), Some(Event::Message(_))));
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            content.contains("pumped line") && content.contains("disk line"),
+            "pump 后应已落盘: {content}"
+        );
     }
 
     /// MCP 审计 Tab：切到 Tab 2 读取最近调用记录（时间/客户端/工具/成败/耗时/摘要），

@@ -183,7 +183,12 @@ printf '%s\n' \
 ```
 
 输出里应出现 `"name":"javamgr"` 与 `"tools":[...]`（33 个）；stdin 关闭后进程立即干净退出。
-端到端回归可跑 `python3 -I scripts/mcp_smoke.py plugin/bin/macos/javamgr`。
+端到端回归可跑：
+- `python3 -I scripts/mcp_smoke.py plugin/bin/macos/javamgr`（协议层 + 面板同步冒烟）
+- `python3 -I scripts/mcp_stability.py <二进制> <套件...>`（协议层 + 19 个原有工具的 259 场景稳定性套件）
+- `python3 scripts/mcp_tools_e2e.py [二进制]`（**33 个工具逐项真实调用**，118 项断言：真实 Java 进程 +
+  本地假 Redis / 假 Elasticsearch / 假 mvn，含 wait_project 日志/端口/退出、JVM 诊断、5 引擎数据库、
+  Redis/ES 客户端与审计脱敏；全部写临时数据目录，不碰真实数据）
 
 33 个工具分五组：
 
