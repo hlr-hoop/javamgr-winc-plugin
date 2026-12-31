@@ -1287,9 +1287,9 @@ impl App {
             "winc/pageResized" | "winc/pageMoved" => {
                 if let Some(page) = Self::known_page(&params["page"])
                     && self.record_page_size(&page, &params)
-                    && self.log_modal.is_some()
                 {
-                    // 放大视图撑满屏幕：页面尺寸变化后按新高度重算行数并重绘。
+                    // 页面尺寸变化后宽度自适应：普通视图重排卡片列数、重算日志折行列数，
+                    // 放大视图按新高度重算行数并撑满屏幕，两种视图都重绘。
                     self.dirty = true;
                 }
             }
@@ -1868,9 +1868,9 @@ impl App {
         (best > 0.0).then_some(best)
     }
 
-    /// 放大日志视图用于估算每行可显示列数的页面内容区宽度：取已打开页面中最小的宽度
-    /// （保守：多页同时打开时保证窄页也不会触发宿主自动折行）；宿主尚未告知宽度时为 `None`。
-    pub fn modal_page_width(&self) -> Option<f32> {
+    /// 已打开页面的内容区宽度（逻辑像素）：多页同时打开时取最小宽度（保守），
+    /// 宿主尚未告知尺寸时为 `None`。用于按页面宽度自适应卡片列数、日志折行列数与输入框宽度。
+    pub fn open_page_width(&self) -> Option<f32> {
         let best = self
             .page_sizes
             .iter()
@@ -1878,6 +1878,12 @@ impl App {
             .map(|(_, (width, _))| *width)
             .fold(f32::INFINITY, f32::min);
         best.is_finite().then_some(best).filter(|w| *w > 0.0)
+    }
+
+    /// 放大日志视图用于估算每行可显示列数的页面内容区宽度：取已打开页面中最小的宽度
+    /// （保守：多页同时打开时保证窄页也不会触发宿主自动折行）；宿主尚未告知宽度时为 `None`。
+    pub fn modal_page_width(&self) -> Option<f32> {
+        self.open_page_width()
     }
 
     /// 某项目日志视图：暂停时返回它自己的冻结快照，否则按当前缓冲实时计算。
@@ -4283,6 +4289,15 @@ mod tests {
         assert!(page::modal_cols(Some(1600.0)) > 200, "宽页面按比例增加列数");
         assert_eq!(page::modal_cols(None), page::LOG_MODAL_COLS);
         assert_eq!(page::normal_cols(None), page::LOG_NORMAL_COLS);
+        // 卡片列数随页面宽度自适应：1142（实测面板）→ 2 列，窄屏 → 1 列，宽屏 → 3 列（上限 3）。
+        assert_eq!(page::card_cols(Some(1142.0)), 2);
+        assert_eq!(page::card_cols(None), 2, "宽度未知时沿用 2 列");
+        assert_eq!(page::card_cols(Some(800.0)), 1);
+        assert_eq!(page::card_cols(Some(1800.0)), 3);
+        assert_eq!(page::card_cols(Some(4000.0)), page::CARD_MAX_COLS);
+        // 普通视图折行列数同样跟随自适应列数：1800 宽 3 列时每列约 76 列，900 宽 1 列时约 118 列。
+        assert_eq!(page::normal_cols(Some(1800.0)), 76);
+        assert_eq!(page::normal_cols(Some(900.0)), 118);
         // 1142 宽、96+ 字符的长行在无关键字放大视图下不应折行，超出 157 列才折。
         let mut app = test_app();
         app.page_sizes.insert(PAGE.to_owned(), (1142.0, 758.0));
@@ -4295,6 +4310,88 @@ mod tests {
         let (_, body, _) = app.log_view_parts("p1");
         assert!(body.contains("END"), "120 字符长行在 157 列内完整显示、不折行");
         assert_eq!(body.lines().count(), 1);
+    }
+
+    /// 卡片列数随页面宽度自适应：宿主 `winc/pageResized` 改变页面宽度后，普通视图也重绘，
+    /// 项目卡片按 `card_cols` 重排（1142 → 2 列，1800 → 3 列，900 → 1 列），每行卡片均 `grow` 平分行宽。
+    #[test]
+    fn cards_reflow_with_page_width() {
+        fn card_rows(app: &App) -> Vec<Vec<String>> {
+            let roots = page::panel_nodes(app, PAGE);
+            let tree = json!({ "children": roots });
+            let Some(java) = node_by_id(&tree, "tab-java") else {
+                return Vec::new();
+            };
+            java["children"]
+                .as_array()
+                .map(|children| {
+                    children
+                        .iter()
+                        .filter(|node| {
+                            node["direction"] == "row"
+                                && node["gap"] == 12
+                                && node["children"][0]["style"] == "card"
+                        })
+                        .map(|node| {
+                            node["children"]
+                                .as_array()
+                                .map(|cards| {
+                                    cards
+                                        .iter()
+                                        .map(|card| {
+                                            card["children"][0]["children"][0]["spans"][1]["text"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .to_owned()
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        }
+        let mut app = test_app();
+        for index in 0..6 {
+            app.projects.push(test_project(
+                &format!("p{index}"),
+                &format!("proj-{index}"),
+            ));
+        }
+        app.open_pages.insert(PAGE.to_owned());
+        app.page_sizes.insert(PAGE.to_owned(), (1142.0, 758.0));
+
+        let rows = card_rows(&app);
+        assert_eq!(rows.len(), 3, "1142 宽：6 张卡片排 3 行");
+        assert!(rows.iter().all(|row| row.len() == 2), "1142 宽每行 2 列");
+
+        // 窗口拉宽到 1800：普通视图 resize 也触发重绘，3 列 × 2 行。
+        app.dirty = false;
+        app.handle_message(json!({
+            "method": "winc/pageResized",
+            "params": { "page": PAGE, "width": 1800.0, "height": 900.0 }
+        }));
+        assert!(app.dirty, "普通视图 resize 后需要重绘以重排列数与折行");
+        let rows = card_rows(&app);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.len() == 3), "1800 宽每行 3 列");
+
+        // 窗口收窄到 900：1 列 × 6 行。
+        app.handle_message(json!({
+            "method": "winc/pageResized",
+            "params": { "page": PAGE, "width": 900.0, "height": 900.0 }
+        }));
+        let rows = card_rows(&app);
+        assert_eq!(rows.len(), 6);
+        assert!(rows.iter().all(|row| row.len() == 1), "900 宽每行 1 列");
+
+        // 日志工具行的关键字输入框 `grow` 撑满剩余宽度。
+        app.log_open.insert("p0".into());
+        let tree = json!({ "children": page::panel_nodes(&app, PAGE) });
+        let filter = node_by_id(&tree, "filter:p0").unwrap();
+        assert_eq!(filter["grow"], true, "关键字输入框随页面宽度拉伸");
+        let _ = std::fs::remove_dir_all(app.data_base());
     }
 
     /// 停止日志刷新：冻结界面快照；实时刷新：恢复跟随最新日志。
@@ -5276,10 +5373,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(app.data_base());
     }
 
-    /// 两列布局：每行最多 2 张项目卡片（每张 grow 平分宽度）；放大日志后模态关键字框声明
-    /// `escape` 键并由 `winc/focus` 取得焦点，收到 `winc/key(escape)` 还原日志视图。
+    /// 自适应列数：每行卡片数随页面宽度变化（1800 宽 → 3 列，每张 grow 平分宽度）；
+    /// 放大日志后模态关键字框声明 `escape` 键并由 `winc/focus` 取得焦点，收到 `winc/key(escape)` 还原日志视图。
     #[test]
-    fn two_cards_per_row_and_escape_restores_modal() {
+    fn cards_adapt_to_width_and_escape_restores_modal() {
         let mut app = test_app();
         for i in 0..5 {
             app.projects.push(Project {
@@ -5298,7 +5395,7 @@ mod tests {
             "method": "winc/pageOpened",
             "params": { "page": PAGE, "tab": 7, "width": 1800.0, "height": 1000.0 }
         }));
-        // 第一行 2 张、第二行 2 张、第三行 1 张；卡片均 grow。
+        // 1800 宽自适应排 3 列：第一行 3 张、第二行 2 张；卡片均 grow 平分宽度。
         let roots = serde_json::to_value(page::panel_nodes(&app, PAGE)).unwrap();
         let mut rows: Vec<&Value> = Vec::new();
         fn collect<'a>(node: &'a Value, rows: &mut Vec<&'a Value>) {
@@ -5309,7 +5406,7 @@ mod tests {
                 return;
             }
             if let Some(children) = node.get("children").and_then(Value::as_array) {
-                if children.len() == 2
+                if children.len() >= 2
                     && children.iter().all(|c| c.get("id").is_none() && c["type"] == "box" && c["style"] == "card")
                 {
                     rows.push(node);
@@ -5320,17 +5417,18 @@ mod tests {
             }
         }
         collect(&roots, &mut rows);
-        assert_eq!(rows.len(), 2, "5 张卡片应组成两行各 2 张（余 1 张单独一行）");
+        assert_eq!(rows.len(), 2, "1800 宽 5 张卡片按 3 列排两行（3 + 2）");
+        assert_eq!(rows[0]["children"].as_array().unwrap().len(), 3, "第一行 3 张");
+        assert_eq!(rows[1]["children"].as_array().unwrap().len(), 2, "第二行余 2 张");
         for row in &rows {
-            let pair: Vec<&Value> = row["children"].as_array().unwrap().iter().collect();
-            assert!(pair.iter().all(|c| c["grow"] == true), "2 张卡片都 grow 平分宽度");
+            let cards: Vec<&Value> = row["children"].as_array().unwrap().iter().collect();
+            assert!(cards.iter().all(|c| c["grow"] == true), "卡片都 grow 平分宽度");
         }
         let first = rows[0]["children"].to_string();
-        assert!(first.contains("jar-0") && first.contains("jar-1"));
-        assert!(!first.contains("jar-2"), "每行只有 2 张卡片");
+        assert!(first.contains("jar-0") && first.contains("jar-1") && first.contains("jar-2"));
+        assert!(!first.contains("jar-3"), "每行最多 3 张卡片");
         let second = rows[1]["children"].to_string();
-        assert!(second.contains("jar-2") && second.contains("jar-3"));
-        // 第 5 个 jar 在第三行（单独一个 row box）。
+        assert!(second.contains("jar-3") && second.contains("jar-4"));
         assert!(roots.to_string().contains("jar-4"));
 
         // 放大日志：模态关键字框声明 escape 键，并登记待聚焦（渲染后发 winc/focus）。

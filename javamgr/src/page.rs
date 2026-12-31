@@ -52,10 +52,28 @@ const LOG_CODE_CHAR: f32 = 6.93;
 /// 模态视图左右两侧被页面留白、卡片内边距、日志框内边距与滚动条占去的总宽度（逻辑像素）。
 /// 实测页面宽 1142 时日志框内可容纳约 159 列，取 157 列留 2 列余量。
 const LOG_MODAL_HCHROME: f32 = 50.0;
-/// 普通视图：页面左右留白 + 两列卡片间距。
-const LOG_NORMAL_PAGE_MARGIN: f32 = 36.0;
+/// 普通视图：页面左右留白（不含卡片列间距）。
+const LOG_NORMAL_PAGE_PAD: f32 = 24.0;
 /// 普通视图：每张卡片内被卡片内边距、日志框内边距与滚动条占去的宽度。
 const LOG_NORMAL_CARD_CHROME: f32 = 54.0;
+/// 项目卡片列间距（与行容器 `gap` 一致），随页面宽度自适应列数。
+pub const CARD_GAP: usize = 12;
+/// 项目卡片每列的最小可用宽度：页面越宽自动排更多列，避免固定两列在大屏上浪费宽度。
+const CARD_MIN_WIDTH: f32 = 460.0;
+/// 卡片自适应列数上限：列太多会让每张卡片底部的操作按钮行被挤压。
+pub const CARD_MAX_COLS: usize = 3;
+
+/// 项目卡片自适应列数：按宿主上报的页面内容区宽度换算，每列至少约 `CARD_MIN_WIDTH`；
+/// 宽度未知时按 2 列（默认面板宽度），列数限制在 1–3 列。
+/// 1142 宽（实测面板）→ 2 列，约 956 宽以下 → 1 列，约 1650 宽以上 → 3 列。
+pub fn card_cols(page_width: Option<f32>) -> usize {
+    let Some(width) = page_width.filter(|w| *w > 0.0) else {
+        return 2;
+    };
+    let gap = CARD_GAP as f32;
+    (((width - LOG_NORMAL_PAGE_PAD + gap) / (CARD_MIN_WIDTH + gap)).floor() as usize)
+        .clamp(1, CARD_MAX_COLS)
+}
 
 /// 模态日志视图在已知页面宽度时，每行可显示的等宽列数（含行首 2 列标记前缀 `▶ `）。
 /// 页面宽度未知时退回 `LOG_MODAL_COLS`。
@@ -67,13 +85,15 @@ pub fn modal_cols(page_width: Option<f32>) -> usize {
         .clamp(LOG_MIN_COLS, LOG_MAX_COLS)
 }
 
-/// 普通日志视图（两列卡片布局）在已知页面宽度时，每行可显示的等宽列数
-/// （不含搜索命中标记 `▶ `）。页面宽度未知时退回 `LOG_NORMAL_COLS`。
+/// 普通日志视图在已知页面宽度时，每行可显示的等宽列数（不含搜索命中标记 `▶ `）：
+/// 按 `card_cols` 换算出的每行列数平分可用宽度（页面左右留白 + 列间距）。宽度未知时退回 `LOG_NORMAL_COLS`。
 pub fn normal_cols(page_width: Option<f32>) -> usize {
     let Some(width) = page_width.filter(|w| *w > 0.0) else {
         return LOG_NORMAL_COLS;
     };
-    let card_width = (width - LOG_NORMAL_PAGE_MARGIN) / 2.0 - LOG_NORMAL_CARD_CHROME;
+    let cols = card_cols(Some(width));
+    let gap = CARD_GAP as f32 * (cols - 1) as f32;
+    let card_width = (width - LOG_NORMAL_PAGE_PAD - gap) / cols as f32 - LOG_NORMAL_CARD_CHROME;
     ((card_width / LOG_CODE_CHAR).floor() as usize).clamp(LOG_MIN_COLS, LOG_MAX_COLS)
 }
 /// 模态日志视图在已知页面高度时撑满屏幕：按页面高度换算框内行数。
@@ -375,12 +395,14 @@ pub fn panel_nodes(app: &App, page_id: &str) -> Vec<Value> {
             )));
         }
         let cards: Vec<Value> = visible.iter().map(|p| project_card(app, p)).collect();
-        // 两列布局：每行最多 2 张卡片（每张 grow 平分宽度）。
-        for row_cards in cards.chunks(2) {
+        // 卡片列数随页面宽度自适应（1–3 列），每张卡片 grow 平分行宽；
+        // 页面窗口缩放后由 `winc/pageResized` 触发重绘并按新宽度重排列数。
+        let cols = card_cols(app.open_page_width());
+        for row_cards in cards.chunks(cols) {
             java_tab.push(json!({
                 "type": "box",
                 "direction": "row",
-                "gap": 12,
+                "gap": CARD_GAP,
                 "children": row_cards
             }));
         }
@@ -551,10 +573,12 @@ fn log_controls(app: &App, id: &str, modal: bool) -> Vec<Value> {
     let level_name = ui.level_filter.map(Level::name).unwrap_or("全部");
     let paused = ui.paused;
     // 模态（放大）视图的关键字输入框声明 Esc 键：由宿主发出 `winc/key`，插件据此还原。
+    // `grow` 让输入框在工具行里撑满剩余宽度，屏幕变宽时随页面一起拉伸。
     let mut filter = json!({
         "type": "input",
         "id": format!("filter:{id}"),
         "value": &ui.keyword,
+        "grow": true,
         "placeholder": if modal { "关键字过滤（按 Esc 还原）" } else { "关键字过滤" }
     });
     if modal {

@@ -13,10 +13,11 @@
 - **MCP 工具 19 → 33**（新增 14 个：`wait_project` / `health_check` / `get_test_report` / `get_audit_log` / `jvm_info` / `thread_dump` / `heap_histo` / `diagnose` / `list_java_processes` / `db_version` / `redis_command` / `redis_eval` / `es_search` / `es_request`）；`initialize` 版本同步为 0.3.0（`plugin.json` 0.3.0）；`db_query` 结果增加 `engine`，`db_query` / `redis_command` schema 补 `confirm`
 - **面板布局（A 方案）**：顶部工具栏末尾新增「日志设置」按钮，点开后以浅底卡片展开（默认收起，不再常驻主操作区）：复选框「保存日志文件到磁盘」（`config.json` 的 `persistLogs`，默认开；关闭后日志只进内存缓冲、不写运行/测试日志、不读文件，「打开日志文件」与日志目录按钮置灰，页底说明切为「日志仅保留内存」）+「日志目录」输入框 / 保存路径 / 恢复默认 logs；页底说明按落盘状态显示两种文案
 - **新增第三个 Tab「MCP 审计」**：表格展示最近 100 条 `tools/call` 记录（时间 UTC、客户端、工具、结果 ✓/✗、耗时、脱敏参数或错误摘要，最新在上），带「刷新记录」「打开审计文件」按钮，顶部显示审计文件路径；进入 Tab 自动加载，`tab_index` 支持字符串「MCP 审计」/「2」；数据库表单「数据库名」字段按引擎切换文案（SQL 库名 / Redis 库号 0–15 / ES 默认索引）
+- **宽度自适应布局（不写死宽度/列数）**：项目卡片列数由写死 2 列改为按页面宽度换算（`page::card_cols`：每列至少约 460px，宽度未知时按 2 列，上限 3 列——1142 宽 2 列、约 956 宽以下 1 列、约 1650 宽以上 3 列），每张卡片 `grow` 平分行宽；普通日志折行列数同步按自适应列数换算每列宽度；`winc/pageResized` 在普通视图也触发重绘（原先仅放大视图重绘），缩放窗口即时重排列数与折行；日志关键字过滤输入框加 `grow` 撑满工具行剩余宽度
 - **修复（MCP 阻塞工具事件泵）**：主循环改为由 `App::next_event/attach_events` 驱动，`wait_project` 轮询期间调用 `App::pump_events()` 处理积压的 `Output` / `Exited`（日志实时入内存并落盘、进程退出清理槽位，MCP 新消息/关 stdin/Reload 延后按序处理）；修复 MCP 模式下调用阻塞工具期间事件循环被卡住导致「`wait_project` 等日志子串基本必然超时、日志不落盘、构建/测试状态不推进」的缺陷
 - **修复（`wait_project` untilExit 目标）**：项目 java 同时在跑时，`untilExit` 优先等构建 / 测试进程结束（`build → test → java`），不再误盯常驻的 java 进程导致永远等不到
 - **新增全工具端到端测试脚本** `scripts/mcp_tools_e2e.py`：33 个工具逐项真实调用、118 项断言（真实 Java 进程监听端口 + 假 Redis/ES/mvn + 假 surefire 报告），覆盖协议层、P0 闭环、JVM 诊断、5 引擎数据库、Redis/ES 协议与审计脱敏；全部写临时目录
-- **回归**：`cargo test` 100 passed（新增落盘开关、审计 Tab、事件泵三条用例）；`scripts/mcp_tools_e2e.py` **118/118 PASS**；`scripts/mcp_stability.py` 20 个套件 259 场景全部 PASS（修正 Linux 夹具数据目录：子进程设 `XDG_DATA_HOME` 指向夹具的 `Library/Application Support`；更新引擎错误文案断言与 33 工具清单断言）；端到端验证 Redis/ES（本地假 RESP2/HTTP 服务端）与审计脱敏全部通过
+- **回归**：`cargo test` 101 passed（新增落盘开关、审计 Tab、事件泵、卡片按页面宽度重排四条用例）；`scripts/mcp_tools_e2e.py` **118/118 PASS**；`scripts/mcp_stability.py` 20 个套件 259 场景全部 PASS（修正 Linux 夹具数据目录：子进程设 `XDG_DATA_HOME` 指向夹具的 `Library/Application Support`；更新引擎错误文案断言与 33 工具清单断言）；端到端验证 Redis/ES（本地假 RESP2/HTTP 服务端）与审计脱敏全部通过
 
 ## 0.2.0
 
