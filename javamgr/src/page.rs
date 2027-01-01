@@ -1182,6 +1182,11 @@ fn db_query_section(app: &App, db: &Database) -> Vec<Value> {
             "text": format!("数据库查询 · {}（{}）", db.name, db.kind_label()),
             "bold": true
         }),
+    ];
+    if !db.is_redis() && !db.is_es() {
+        nodes.extend(db_catalog_pickers(app, db));
+    }
+    nodes.extend([
         json!({
             "type": "input",
             "id": "sql-input",
@@ -1193,7 +1198,7 @@ fn db_query_section(app: &App, db: &Database) -> Vec<Value> {
             button("db-run", "执行 SQL / 脚本", true),
             button("db-close-query", "收起查询", false),
         ]),
-    ];
+    ]);
     if !hint.is_empty() {
         nodes.push(muted(hint));
     }
@@ -1203,6 +1208,60 @@ fn db_query_section(app: &App, db: &Database) -> Vec<Value> {
             nodes.push(json!({ "type": "text", "text": format!("✗ {err}"), "fg": "ansi:red" }));
         }
         None => nodes.push(muted("结果将显示在这里（单条查询每集最多 100 行）。")),
+    }
+    nodes
+}
+
+/// 查询区的库 / schema 下拉选择 + 刷新按钮：不选时用配置默认库；选中下拉项后本次
+/// 执行临时切换到该库 / search_path（不改保存的配置）。schema 下拉仅 PostgreSQL 显示。
+fn db_catalog_pickers(app: &App, db: &Database) -> Vec<Value> {
+    let default_db = "（配置默认）";
+    let mut db_options = vec![default_db.to_owned()];
+    if let Some(Ok(cat)) = &app.db_catalog {
+        db_options.extend(cat.databases.iter().cloned());
+    }
+    let picked_db = if app.db_pick_db.is_empty() {
+        default_db.to_owned()
+    } else {
+        app.db_pick_db.clone()
+    };
+    let mut nodes = vec![row(vec![
+        json!({
+            "type": "select",
+            "id": "db-db-select",
+            "options": db_options,
+            "value": [picked_db]
+        }),
+        button(
+            "db-refresh-catalog",
+            if app.db_catalog_loading { "刷新中…" } else { "刷新库 / schema" },
+            false
+        ),
+    ])];
+    if db.is_postgres() {
+        let default_schema = "（默认 search_path）";
+        let mut schema_options = vec![default_schema.to_owned()];
+        if let Some(Ok(cat)) = &app.db_catalog {
+            schema_options.extend(cat.schemas.iter().cloned());
+        }
+        let picked_schema = if app.db_pick_schema.is_empty() {
+            default_schema.to_owned()
+        } else {
+            app.db_pick_schema.clone()
+        };
+        nodes.push(row(vec![json!({
+            "type": "select",
+            "id": "db-schema-select",
+            "options": schema_options,
+            "value": [picked_schema]
+        })]));
+    }
+    if let Some(Err(err)) = &app.db_catalog {
+        nodes.push(json!({ "type": "text", "text": format!("刷新失败：{err}"), "fg": "ansi:red" }));
+    } else {
+        nodes.push(muted(
+            "库 / schema 下拉默认使用配置里的库；「刷新库 / schema」实时拉取服务器最新列表。",
+        ));
     }
     nodes
 }

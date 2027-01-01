@@ -99,7 +99,12 @@
     数据库配置（类型：…）」，无匹配显示空状态提示；「清空筛选」同时重置关键字、生效词与类型。
   - **查询入口按需显示**：默认不显示查询区；只有点击某个数据库卡片上的 **「选择并查询」** 后，
     才在该卡片内展开 SQL/脚本输入框与结果表（再次点击或「收起查询」即隐藏）。支持多语句脚本并
-    按语句展示多个结果集。查询区面向 SQL 引擎（MySQL / PostgreSQL / Doris）；Redis 与
+    按语句展示多个结果集。**库 / schema 选择**：SQL 输入框上方有「数据库」下拉框与「刷新库 / schema」
+    按钮——下拉默认是「（配置默认）」，刷新后列出服务器当前实际库名（PostgreSQL 另有 schema 下拉，
+    切换数据库时自动按新库重拉 schema 列表）；刷新在后台线程执行，连接断开或隧道失效会自动重建；
+    选中某项后**本次执行**临时切换到该库 / `search_path`，不改动已保存的配置。配置里的默认库若在
+    服务器上已被删除，MySQL/Doris 的刷新会降级为不带默认库连接 `SHOW DATABASES`，仍能刷出新库。
+    查询区面向 SQL 引擎（MySQL / PostgreSQL / Doris）；Redis 与
     Elasticsearch 卡片展开后显示对应提示，查询/操作请用 MCP 工具（`redis_command` / `redis_eval` /
     `es_search` / `es_request`）。
 
@@ -262,7 +267,10 @@ printf '%s\n' \
   `statementCount` 与 `results` 数组（每个结果集含 `index` / `columns` / `rows` / `affected` /
   `truncated`，每集最多 100 行），并返回 `viaTunnel` / `viaProxy` 标识链路。Redis 配置下 `db_query`
   把命令文本按空格拆分后当一条 Redis 命令执行（FLUSHALL/SHUTDOWN/CONFIG SET 等破坏性命令须
-  `confirm=true`）；ES 配置返回指引，改用 `es_search` / `es_request`。
+  `confirm=true`）；ES 配置返回指引，改用 `es_search` / `es_request`。可选参数 `useDatabase`
+  （本次临时连接的库名，MySQL/Doris 库名或 PostgreSQL dbname）与 `useSchema`（PostgreSQL 连接后先
+  `SET search_path`）用于临时换库 / 换 schema 执行而不改配置，返回中会回显实际使用的覆盖值；
+  PostgreSQL 执行失败时错误信息包含服务器返回的具体原因与 SQLSTATE。
 - `db_add` / `db_remove`：新增（`kind` 支持 `mysql`（默认）/ `postgres` / `doris` / `redis` / `es`，
   接受 `pg`、`pgsql`、`apache-doris`、`dorisdb`、`elasticsearch` 别名；缺省端口
   3306/5432/9030/6379/9200；`jump` SSH 隧道或 `proxy` 普通代理 `socks5|http`，两者互斥；

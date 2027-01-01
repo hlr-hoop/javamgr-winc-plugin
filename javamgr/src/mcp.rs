@@ -349,7 +349,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
     ),
     (
         "db_query",
-        "在指定数据库执行任意数据库命令及多语句 SQL 脚本：SQL 引擎（MySQL/PostgreSQL/Doris）支持 DDL/DML/DCL、SHOW、EXPLAIN、CALL 存储过程及分号分隔的多条语句脚本（PostgreSQL 支持 dollar-quoted 函数体脚本；MySQL 自动遍历多结果集）；Redis 配置按空格拆分命令行执行单条命令（FLUSHALL/SHUTDOWN/CONFIG SET 等破坏性命令须 confirm=true）；Elasticsearch 配置请改用 es_search / es_request。单条查询返回 columns/rows 与 engine；脚本执行多条语句时额外按序返回 results 数组（每项含 index/columns/rows/affected/truncated）",
+        "在指定数据库执行任意数据库命令及多语句 SQL 脚本：SQL 引擎（MySQL/PostgreSQL/Doris）支持 DDL/DML/DCL、SHOW、EXPLAIN、CALL 存储过程及分号分隔的多条语句脚本（PostgreSQL 支持 dollar-quoted 函数体脚本；MySQL 自动遍历多结果集）；可用 useDatabase 临时切换到其它库执行（不改保存的配置，也可先用 sql=SHOW DATABASES / SELECT datname FROM pg_database 查看服务器库列表）、useSchema 在 PostgreSQL 下临时 SET search_path；Redis 配置按空格拆分命令行执行单条命令（FLUSHALL/SHUTDOWN/CONFIG SET 等破坏性命令须 confirm=true）；Elasticsearch 配置请改用 es_search / es_request。单条查询返回 columns/rows 与 engine；脚本执行多条语句时额外按序返回 results 数组（每项含 index/columns/rows/affected/truncated）",
         json!({
             "type": "object",
             "properties": {
@@ -357,6 +357,8 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
                 "sql": { "type": "string", "description": "要执行的 SQL 命令或脚本（也可用 command / script 字段传入）" },
                 "command": { "type": "string", "description": "同 sql：数据库命令" },
                 "script": { "type": "string", "description": "同 sql：多语句脚本" },
+                "useDatabase": { "type": "string", "description": "可选：本次执行临时连接的库名（MySQL/Doris 库名、PostgreSQL dbname），留空用配置默认库；不修改已保存配置" },
+                "useSchema": { "type": "string", "description": "可选：PostgreSQL 本次执行前执行 SET search_path 到该 schema；其它引擎忽略" },
                 "confirm": { "type": "boolean", "description": "Redis 配置下的破坏性命令（FLUSHALL/SHUTDOWN/CONFIG SET 等）必须为 true" }
             },
             "required": ["database"]
@@ -896,6 +898,8 @@ fn dispatch(app: &mut App, name: &str, args: &Value) -> Result<Value, String> {
             let sql = sql.ok_or(
                 "缺少 SQL 或数据库命令参数：请传 sql（或 command / script），支持多条语句脚本",
             )?;
+            let use_db = optional_typed_str(args, "useDatabase")?;
+            let use_schema = optional_typed_str(args, "useSchema")?;
             let config = resolve_db(app, &query)?;
             // Redis 配置：db_query 直接当作一条 Redis 命令执行；ES 配置给出工具指引。
             if config.is_redis() {
@@ -919,7 +923,13 @@ fn dispatch(app: &mut App, name: &str, args: &Value) -> Result<Value, String> {
                 );
             }
             let existing = app.tunnels.get(&config.id).map(|(_, port)| *port);
-            let (outcome, new_tunnel) = crate::db::query_via(&config, &sql, existing)?;
+            let (outcome, new_tunnel) = crate::db::query_via_with(
+                &config,
+                &sql,
+                existing,
+                use_db.as_deref(),
+                use_schema.as_deref(),
+            )?;
             if let Some((pid, port)) = new_tunnel.map(|h| (h.pid, h.local_port)) {
                 if let Some((old, _)) = app.tunnels.insert(config.id.clone(), (pid, port)) {
                     crate::procman::kill_pid(old);
@@ -938,6 +948,14 @@ fn dispatch(app: &mut App, name: &str, args: &Value) -> Result<Value, String> {
             if !outcome.results.is_empty() {
                 out["statementCount"] = json!(outcome.results.len());
                 out["results"] = serde_json::to_value(&outcome.results).unwrap_or(Value::Null);
+            }
+            if let Some(name) = use_db.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out["useDatabase"] = json!(name);
+            }
+            if config.is_postgres()
+                && let Some(schema) = use_schema.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                out["useSchema"] = json!(schema);
             }
             Ok(out)
         }

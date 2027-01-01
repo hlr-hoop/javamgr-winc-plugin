@@ -134,6 +134,11 @@ enum Event {
         /// 查询结果或失败原因；成功时附带新开的隧道（如有）。
         outcome: Result<(db::QueryOutcome, Option<(u32, u16)>), String>,
     },
+    /// 一次「刷新库 / schema」在工作线程完成。
+    DbCatalogDone {
+        db_id: String,
+        catalog: Result<(db::Catalog, Option<(u32, u16)>), String>,
+    },
     /// 一次数据库连接（含代理/SSH 隧道）测试完成。
     DbTestDone {
         /// 结果归属 key：已保存库的 id，或 `form`（表单页里未保存的配置）。
@@ -249,6 +254,14 @@ pub struct App {
     sql_text: String,
     /// 最近一次查询结果（面板重渲染用）。
     db_result: Option<Result<db::QueryOutcome, String>>,
+    /// 服务器上的库 / schema 清单（点「刷新库 / schema」实时拉取；None 表示尚未拉取）。
+    db_catalog: Option<Result<db::Catalog, String>>,
+    /// 是否正在后台刷新库 / schema。
+    db_catalog_loading: bool,
+    /// 查询区本次选择的库（空串 = 配置默认库）。
+    db_pick_db: String,
+    /// 查询区本次选择的 PostgreSQL schema（空串 = 默认 search_path）。
+    db_pick_schema: String,
     /// 活跃隧道：库 id →（ssh 进程号，本地端口）。
     tunnels: HashMap<String, (u32, u16)>,
     /// 正在测试连接的目标（key：库 id 或 `form`）。
@@ -400,6 +413,10 @@ impl App {
             db_selected: None,
             sql_text: String::new(),
             db_result: None,
+            db_catalog: None,
+            db_catalog_loading: false,
+            db_pick_db: String::new(),
+            db_pick_schema: String::new(),
             tunnels: HashMap::new(),
             db_testing: HashSet::new(),
             db_test: HashMap::new(),
@@ -489,6 +506,7 @@ impl App {
             && !self.dbs.iter().any(|d| &d.id == selected)
         {
             self.db_selected = None;
+            self.reset_db_catalog();
         }
         self.dirty = true;
     }
@@ -969,14 +987,54 @@ impl App {
             return;
         };
         let existing = self.tunnels.get(&db_id).map(|(_, port)| *port);
+        let use_db = (!self.db_pick_db.trim().is_empty()).then(|| self.db_pick_db.trim().to_owned());
+        let use_schema =
+            (!self.db_pick_schema.trim().is_empty()).then(|| self.db_pick_schema.trim().to_owned());
         let tx = self.events.clone();
         std::thread::spawn(move || {
-            let outcome = db::query_via(&config, sql.trim(), existing);
+            let outcome = db::query_via_with(
+                &config,
+                sql.trim(),
+                existing,
+                use_db.as_deref(),
+                use_schema.as_deref(),
+            );
             let _ = tx.send(Event::DbDone {
                 db_id,
                 outcome: outcome.map(|(query, tunnel)| {
                     (query, tunnel.map(|h| (h.pid, h.local_port)))
                 }),
+            });
+        });
+    }
+
+    fn reset_db_catalog(&mut self) {
+        self.db_catalog = None;
+        self.db_catalog_loading = false;
+        self.db_pick_db.clear();
+        self.db_pick_schema.clear();
+    }
+
+    /// 后台实时拉取服务器上的库 / schema 清单（连接断开会自动重建隧道/连接）。
+    fn run_load_catalog(&mut self, db_id: String) {
+        if self.db_catalog_loading {
+            self.notify("正在刷新库 / schema，请稍候…", false);
+            return;
+        }
+        let Some(config) = self.dbs.iter().find(|d| d.id == db_id).cloned() else {
+            self.notify("数据库配置不存在", true);
+            return;
+        };
+        let existing = self.tunnels.get(&db_id).map(|(_, port)| *port);
+        let tx = self.events.clone();
+        self.db_catalog_loading = true;
+        self.dirty = true;
+        let use_db = (!self.db_pick_db.trim().is_empty()).then(|| self.db_pick_db.trim().to_owned());
+        std::thread::spawn(move || {
+            let catalog = db::load_catalog(&config, existing, use_db.as_deref());
+            let _ = tx.send(Event::DbCatalogDone {
+                db_id,
+                catalog: catalog.map(|(cat, tunnel)| (cat, tunnel.map(|h| (h.pid, h.local_port)))),
             });
         });
     }
@@ -1198,6 +1256,32 @@ impl App {
                     }
                     Err(err) => {
                         self.db_result = Some(Err(err));
+                    }
+                }
+                self.dirty = true;
+            }
+            Event::DbCatalogDone { db_id, catalog } => {
+                self.db_catalog_loading = false;
+                if let Ok((_, Some((pid, port)))) = &catalog
+                    && self.db_selected.as_deref() == Some(db_id.as_str())
+                    && let Some((old, _)) = self.tunnels.insert(db_id.clone(), (*pid, *port))
+                {
+                    procman::kill_pid(old);
+                }
+                if self.db_selected.as_deref() == Some(db_id.as_str()) {
+                    match catalog {
+                        Ok((cat, _)) => {
+                            let count = cat.databases.len();
+                            self.db_catalog = Some(Ok(cat));
+                            self.notify(
+                                &format!("已刷新服务器库 / schema 列表（{count} 个库）"),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.db_catalog = Some(Err(err.clone()));
+                            self.notify(&format!("刷新库 / schema 失败：{err}"), true);
+                        }
                     }
                 }
                 self.dirty = true;
@@ -2282,11 +2366,18 @@ impl App {
                     self.db_selected = Some(target.to_owned());
                     self.db_result = None;
                 }
+                self.reset_db_catalog();
                 self.dirty = true;
             }
             "db-close-query" => {
                 self.db_selected = None;
+                self.reset_db_catalog();
                 self.dirty = true;
+            }
+            "db-refresh-catalog" => {
+                if let Some(id) = self.db_selected.clone() {
+                    self.run_load_catalog(id);
+                }
             }
             "db-edit" => {
                 if let Some(found) = self.dbs.iter().find(|d| d.id == target).cloned() {
@@ -2551,6 +2642,33 @@ impl App {
             self.dirty = true;
             return;
         }
+        if id == "db-db-select" {
+            self.db_pick_db = select_value_text(&params["value"]);
+            if self.db_pick_db == "（配置默认）" {
+                self.db_pick_db.clear();
+            }
+            self.db_pick_schema.clear();
+            // PostgreSQL 的 schema 属于库：换库时自动按新库重新拉取 schema 列表。
+            let pg_db = self
+                .db_selected
+                .as_deref()
+                .and_then(|sel| self.dbs.iter().find(|d| d.id == sel))
+                .filter(|d| d.is_postgres())
+                .map(|d| d.id.clone());
+            if let Some(id) = pg_db {
+                self.run_load_catalog(id);
+            }
+            self.dirty = true;
+            return;
+        }
+        if id == "db-schema-select" {
+            self.db_pick_schema = select_value_text(&params["value"]);
+            if self.db_pick_schema == "（默认 search_path）" {
+                self.db_pick_schema.clear();
+            }
+            self.dirty = true;
+            return;
+        }
         if id == "log-persist" {
             self.set_persist_logs(params["value"].as_bool().unwrap_or(false));
             return;
@@ -2665,6 +2783,7 @@ impl App {
         if self.db_selected.as_deref() == Some(id) {
             self.db_selected = None;
             self.db_result = None;
+            self.reset_db_catalog();
         }
         if self.db_form.as_ref().and_then(|f| f.editing_id.as_deref()) == Some(id) {
             self.db_form = None;
@@ -3674,6 +3793,15 @@ fn tab_index(value: &Value) -> usize {
 }
 
 /// 解析 select 的变更值文字（兼容数组、字符串、索引数字）。
+/// 下拉框 `winc/change` 的文本值（兼容字符串或数组首项）。
+fn select_value_text(value: &Value) -> String {
+    match value {
+        Value::Array(items) => items.first().and_then(Value::as_str).unwrap_or("").to_owned(),
+        Value::String(text) => text.clone(),
+        _ => String::new(),
+    }
+}
+
 fn option_text(value: &Value, options: &[&str]) -> String {
     match value {
         Value::Array(items) => items
@@ -4472,6 +4600,120 @@ mod tests {
         assert!(app.log_open.contains("p1") && !app.log_open.contains("p2"));
         let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
         assert!(tree.contains("logview:p1") && !tree.contains("logview:p2"));
+    }
+
+    /// 查询区可下拉选择库 / schema（配置默认或服务器刷新出的值），选择后本次查询
+    /// 使用覆盖参数；切换卡片 / 关闭查询会重置选择与清单。
+    #[test]
+    fn db_query_override_pickers_and_catalog_refresh() {
+        let mut app = test_app();
+        app.active_tab = page::TAB_DB;
+        for (id, kind) in [("db1", "mysql"), ("db2", "postgres")] {
+            app.dbs.push(db::Database {
+                id: id.into(),
+                name: format!("库{id}"),
+                kind: kind.into(),
+                host: "127.0.0.1".into(),
+                port: if kind == "mysql" { 3306 } else { 5432 },
+                user: "u".into(),
+                password: String::new(),
+                database: "default_db".into(),
+                tunnel: None,
+                proxy: None,
+            });
+        }
+        app.handle_click("db-select:db1");
+        let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
+        assert!(tree.contains("\"id\":\"db-db-select\"") && tree.contains("db-refresh-catalog"));
+        assert!(tree.contains("（配置默认）"));
+        assert!(!tree.contains("db-schema-select"), "MySQL 不显示 schema 下拉框");
+        assert!(app.db_catalog.is_none(), "未刷新时清单为空");
+
+        app.handle(Event::DbCatalogDone {
+            db_id: "db1".into(),
+            catalog: Ok((
+                db::Catalog {
+                    databases: vec!["app".into(), "report".into()],
+                    schemas: Vec::new(),
+                },
+                None,
+            )),
+        });
+        let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
+        assert!(tree.contains("\"app\"") && tree.contains("\"report\""));
+
+        app.handle_change(&json!({ "id": "db-db-select", "value": "report" }));
+        assert_eq!(app.db_pick_db, "report");
+        app.handle_change(&json!({ "id": "db-db-select", "value": "（配置默认）" }));
+        assert!(app.db_pick_db.is_empty(), "选「配置默认」清空覆盖");
+        assert!(!app.db_catalog_loading, "MySQL 切库不触发 schema 重拉");
+
+        // 刷新失败展示错误文本；切到 PostgreSQL 卡后重置。
+        app.db_pick_db = "app".into();
+        app.handle(Event::DbCatalogDone {
+            db_id: "db1".into(),
+            catalog: Err("连接失败：refused".into()),
+        });
+        let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
+        assert!(tree.contains("连接失败：refused"), "失败原因显示在查询区");
+        app.handle_click("db-select:db2");
+        assert!(app.db_pick_db.is_empty() && app.db_catalog.is_none());
+        let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
+        assert!(tree.contains("db-schema-select"), "PostgreSQL 显示 schema 下拉框");
+        app.db_pick_schema = "old".into();
+        app.handle_change(&json!({ "id": "db-db-select", "value": "postgres" }));
+        assert!(app.db_pick_schema.is_empty(), "PG 换库清空已选 schema");
+        assert!(app.db_catalog_loading, "PG 换库自动重拉 schema 列表");
+        // 后台线程会按 127.0.0.1:5432 尝试连接；这里不依赖其真实网络结果，直接测下拉事件。
+        app.db_catalog_loading = false;
+        app.handle_change(&json!({ "id": "db-schema-select", "value": ["biz"] }));
+        assert_eq!(app.db_pick_schema, "biz");
+        app.handle_change(&json!({ "id": "db-schema-select", "value": "（默认 search_path）" }));
+        assert!(app.db_pick_schema.is_empty());
+    }
+
+    /// 真实库全流程验证（默认跳过）：设 `JAVAMGR_TEST_PG_PW` 后执行
+    /// `cargo test panel_db_flow_with_real_pg -- --ignored`。
+    #[test]
+    #[ignore]
+    fn panel_db_flow_with_real_pg() {
+        let mut app = test_app();
+        app.active_tab = page::TAB_DB;
+        app.dbs.push(db::Database {
+            id: "pg-real".into(),
+            name: "本地PG".into(),
+            kind: "postgres".into(),
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "agent".into(),
+            password: std::env::var("JAVAMGR_TEST_PG_PW").unwrap_or_default(),
+            database: "postgres".into(),
+            tunnel: None,
+            proxy: None,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.events = tx;
+
+        app.handle_click("db-select:pg-real");
+        app.handle_click("db-refresh-catalog");
+        let ev = rx.recv_timeout(Duration::from_secs(10)).expect("刷新结果事件");
+        assert!(matches!(ev, Event::DbCatalogDone { .. }));
+        app.handle(ev);
+        assert!(matches!(app.db_catalog.as_ref(), Some(Ok(_))));
+
+        app.handle_change(&json!({ "id": "db-db-select", "value": "appdb" }));
+        let ev = rx.recv_timeout(Duration::from_secs(10)).expect("换库后自动重拉 schema 事件");
+        app.handle(ev);
+        assert_eq!(app.db_pick_db, "appdb");
+
+        app.handle_change(&json!({ "id": "db-schema-select", "value": "biz" }));
+        assert_eq!(app.db_pick_schema, "biz");
+        app.handle_message(json!({"method":"winc/input","params":{"page":"panel","id":"sql-input","value":"SELECT label FROM items"}}));
+        app.handle_click("db-run");
+        let ev = rx.recv_timeout(Duration::from_secs(10)).expect("查询结果事件");
+        app.handle(ev);
+        let out = app.db_result.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(out.rows, vec![vec!["biz-row".to_owned()]], "{out:?}");
     }
 
     /// 数据库独立 Tab：查询入口仅在选择配置后出现，表单可新增、编辑并落盘。

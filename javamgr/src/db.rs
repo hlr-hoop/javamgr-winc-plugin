@@ -1200,10 +1200,130 @@ pub const MAX_ROWS: usize = 100;
 
 /// 执行一条 SQL：有 SSH 隧道先复用（`existing` 为已知的本地端口）或新建；有普通代理则
 /// 起临时本地转发；都没有则直连。返回结果与新开的隧道（调用方负责登记与回收）。
+/// 服务器上的库与 schema 清单（查询区「刷新」按钮实时拉取）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Catalog {
+    pub databases: Vec<String>,
+    pub schemas: Vec<String>,
+}
+
+/// MySQL / Doris 中不作为业务库列出的系统库。
+const MYSQL_SYSTEM_DBS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+
+/// PostgreSQL 标识符双引号包裹（内嵌双引号翻倍）。
+fn pg_quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// 从服务器实时拉取库 / schema 清单，供面板选择执行目标。
+/// - MySQL/Doris 的库名清单与默认库无关，配置默认库已删除时仍能刷出新库。
+/// - PostgreSQL 的 schema 属于具体数据库：`use_db` 指定从哪个库里读 schema（None/空用
+///   配置默认库；面板切换数据库下拉时会重新拉取）。
+pub fn load_catalog(
+    db: &Database,
+    existing: Option<u16>,
+    use_db: Option<&str>,
+) -> Result<(Catalog, Option<TunnelHandle>), String> {
+    if db.is_redis() || db.is_es() {
+        return Err(format!("{} 配置不支持查询库 / schema 列表", db.kind_label()));
+    }
+    if db.is_postgres() {
+        let script = "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1; \
+                      SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg\\_%' ORDER BY 1";
+        let mut cfg = db.clone();
+        if let Some(target) = use_db.map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.database = target.to_owned();
+        }
+        let (outcome, tunnel) = query_via(&cfg, script, existing)?;
+        Ok((parse_catalog(true, outcome), tunnel))
+    } else {
+        let mut cfg = db.clone();
+        cfg.database = String::new();
+        let (outcome, tunnel) = query_via(&cfg, "SHOW DATABASES", existing)?;
+        Ok((parse_catalog(false, outcome), tunnel))
+    }
+}
+
+/// 把多语句查询结果整理为 `Catalog`：第一个结果集取库名，PostgreSQL 第二个结果集取 schema。
+fn parse_catalog(is_postgres: bool, outcome: QueryOutcome) -> Catalog {
+    let first_col = |set: &ScriptResult| -> Vec<String> {
+        let mut out = Vec::new();
+        for row in &set.rows {
+            if let Some(cell) = row.first() {
+                let name = cell.trim();
+                if !name.is_empty() && !out.iter().any(|existing| existing == name) {
+                    out.push(name.to_owned());
+                }
+            }
+        }
+        out
+    };
+    let sets: Vec<ScriptResult> = if outcome.results.is_empty() {
+        vec![ScriptResult {
+            index: 1,
+            columns: outcome.columns,
+            rows: outcome.rows,
+            affected: outcome.affected,
+            truncated: outcome.truncated,
+        }]
+    } else {
+        outcome.results
+    };
+    let mut databases = sets.first().map(first_col).unwrap_or_default();
+    if !is_postgres {
+        databases.retain(|name| !MYSQL_SYSTEM_DBS.contains(&name.as_str()));
+    }
+    let schemas = if is_postgres {
+        sets.get(1).map(first_col).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Catalog { databases, schemas }
+}
+
+/// PostgreSQL 错误详情：驱动的 Display 常只有「db error」，需展开服务器返回的具体消息与 SQLSTATE。
+fn pg_err_detail(err: &postgres::Error) -> String {
+    if let Some(db_err) = err.as_db_error() {
+        format!("{}（SQLSTATE {}）", db_err.message(), db_err.code().code())
+    } else {
+        format!("{err}")
+    }
+}
+
+fn pg_error_text(err: postgres::Error) -> String {
+    format!("执行失败：{}", pg_err_detail(&err))
+}
+
 pub fn query_via(
     db: &Database,
     sql: &str,
     existing: Option<u16>,
+) -> Result<(QueryOutcome, Option<TunnelHandle>), String> {
+    query_via_with(db, sql, existing, None, None)
+}
+
+/// `query_via` 带本次执行的库 / schema 覆盖（不改动已保存的配置）：
+/// - `use_db`：临时连接的库名（MySQL/Doris 的库、PostgreSQL 的 dbname），留空用配置默认。
+/// - `use_schema`：仅 PostgreSQL 有效，连接后先执行 `SET search_path`；其他引擎忽略。
+pub fn query_via_with(
+    db: &Database,
+    sql: &str,
+    existing: Option<u16>,
+    use_db: Option<&str>,
+    use_schema: Option<&str>,
+) -> Result<(QueryOutcome, Option<TunnelHandle>), String> {
+    let mut cfg = db.clone();
+    if let Some(name) = use_db.map(str::trim).filter(|name| !name.is_empty()) {
+        cfg.database = name.to_owned();
+    }
+    query_via_inner(&cfg, sql, existing, use_schema)
+}
+
+fn query_via_inner(
+    db: &Database,
+    sql: &str,
+    existing: Option<u16>,
+    use_schema: Option<&str>,
 ) -> Result<(QueryOutcome, Option<TunnelHandle>), String> {
     if let Some(_tunnel) = &db.tunnel {
         let (host, port, handle): (String, u16, Option<TunnelHandle>) = match existing {
@@ -1215,14 +1335,14 @@ pub fn query_via(
                 ("127.0.0.1".to_owned(), h.local_port, Some(h))
             }
         };
-        let mut outcome = run_query(db, &host, port, sql)?;
+        let mut outcome = run_query(db, &host, port, sql, use_schema)?;
         outcome.via_tunnel = true;
         return Ok((outcome, handle));
     }
     if let Some(proxy) = &db.proxy {
         let forward = open_proxy_forward(proxy, &db.host, db.port)
             .map_err(|e| format!("代理本地转发失败：{e}"))?;
-        let mut outcome = run_query(db, "127.0.0.1", forward.local_port, sql).map_err(|err| {
+        let mut outcome = run_query(db, "127.0.0.1", forward.local_port, sql, use_schema).map_err(|err| {
             // 驱动只给 IO 错误时补一次代理握手探测，定位是代理问题还是数据库问题。
             match connect_via_proxy(proxy, &db.host, db.port) {
                 Ok(_) => format!("{err}（代理 {}:{} 与目标已连通）", proxy.host, proxy.port),
@@ -1232,13 +1352,19 @@ pub fn query_via(
         outcome.via_proxy = true;
         return Ok((outcome, None));
     }
-    let outcome = run_query(db, &db.host, db.port, sql)?;
+    let outcome = run_query(db, &db.host, db.port, sql, use_schema)?;
     Ok((outcome, None))
 }
 
 /// 按配置的引擎执行 SQL（MySQL / PostgreSQL；Doris 走 MySQL 协议）。
 /// Redis / ES 不走 SQL 通道，误用 `db_query` 时给出明确指引。
-fn run_query(db: &Database, host: &str, port: u16, sql: &str) -> Result<QueryOutcome, String> {
+fn run_query(
+    db: &Database,
+    host: &str,
+    port: u16,
+    sql: &str,
+    use_schema: Option<&str>,
+) -> Result<QueryOutcome, String> {
     if db.is_redis() {
         return Err("Redis 配置不支持 SQL：请用 redis_command / redis_eval 工具".into());
     }
@@ -1246,7 +1372,7 @@ fn run_query(db: &Database, host: &str, port: u16, sql: &str) -> Result<QueryOut
         return Err("Elasticsearch 配置不支持 SQL：请用 es_search / es_request 工具".into());
     }
     if db.is_postgres() {
-        query_pg(db, host, port, sql)
+        query_pg(db, host, port, sql, use_schema)
     } else {
         query_mysql(db, host, port, sql)
     }
@@ -1313,7 +1439,13 @@ pub fn open_target(db: &Database, existing: Option<u16>) -> Result<Target, Strin
 
 /// PostgreSQL 执行：走简单查询协议（simple query），由服务端按完整脚本语法解析，
 /// 支持任意 SQL/DDL/DCL、`CALL` 以及分号分隔的多语句脚本（含 dollar-quoted 函数体）。
-fn query_pg(db: &Database, host: &str, port: u16, sql: &str) -> Result<QueryOutcome, String> {
+fn query_pg(
+    db: &Database,
+    host: &str,
+    port: u16,
+    sql: &str,
+    use_schema: Option<&str>,
+) -> Result<QueryOutcome, String> {
     use postgres::SimpleQueryMessage;
 
     let mut config = postgres::Config::new();
@@ -1327,9 +1459,12 @@ fn query_pg(db: &Database, host: &str, port: u16, sql: &str) -> Result<QueryOutc
     let mut client = config
         .connect(postgres::NoTls)
         .map_err(|e| format!("连接失败：{e}"))?;
-    let messages = client
-        .simple_query(sql)
-        .map_err(|e| format!("执行失败：{e}"))?;
+    if let Some(schema) = use_schema.map(str::trim).filter(|s| !s.is_empty()) {
+        client
+            .simple_query(&format!("SET search_path TO {}", pg_quote_ident(schema)))
+            .map_err(|e| format!("切换 schema（search_path）失败：{}", pg_err_detail(&e)))?;
+    }
+    let messages = client.simple_query(sql).map_err(pg_error_text)?;
 
     let mut sets: Vec<ScriptResult> = Vec::new();
     let mut columns: Vec<String> = Vec::new();
@@ -1752,6 +1887,92 @@ impl DbForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_catalog_filters_system_dbs_and_reads_pg_schemas() {
+        let make_set = |index, cols: &str, rows: &[&[&str]]| ScriptResult {
+            index,
+            columns: cols.split(',').map(str::to_owned).collect(),
+            rows: rows.iter().map(|r| r.iter().map(|s| s.to_string()).collect()).collect(),
+            affected: 0,
+            truncated: false,
+        };
+        let out = QueryOutcome {
+            columns: vec!["Database".into()],
+            rows: vec![vec!["app".into()], vec!["mysql".into()], vec!["monitor".into()], vec!["app".into()]],
+            affected: 0,
+            total: None,
+            truncated: false,
+            via_tunnel: false,
+            via_proxy: false,
+            results: Vec::new(),
+        };
+        let cat = parse_catalog(false, out);
+        assert_eq!(cat.databases, vec!["app".to_owned(), "monitor".to_owned()]);
+        assert!(cat.schemas.is_empty());
+
+        let out = QueryOutcome {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected: 0,
+            total: None,
+            truncated: false,
+            via_tunnel: false,
+            via_proxy: false,
+            results: vec![
+                make_set(1, "datname", &[&["postgres"], &["appdb"]]),
+                make_set(2, "schema_name", &[&["public"], &["biz"]]),
+            ],
+        };
+        let cat = parse_catalog(true, out);
+        assert_eq!(cat.databases, vec!["postgres".to_owned(), "appdb".to_owned()]);
+        assert_eq!(cat.schemas, vec!["public".to_owned(), "biz".to_owned()]);
+        assert_eq!(pg_quote_ident("my\"schema"), "\"my\"\"schema\"");
+    }
+
+    /// 真实服务端验证（默认跳过，需本机 127.0.0.1 有 MySQL/MariaDB 与 PostgreSQL 测试账号）：
+    /// 通过环境变量 `JAVAMGR_TEST_MYSQL_PW` / `JAVAMGR_TEST_PG_PW` 提供密码后执行
+    /// `cargo test real_catalog -- --ignored`。
+    #[test]
+    #[ignore]
+    fn real_catalog_loads_mysql_dbs_and_pg_schemas() {
+        let my_pw = std::env::var("JAVAMGR_TEST_MYSQL_PW").unwrap_or_default();
+        let pg_pw = std::env::var("JAVAMGR_TEST_PG_PW").unwrap_or_default();
+        let mysql = Database {
+            id: "t-my".into(),
+            name: "t-my".into(),
+            kind: "mysql".into(),
+            host: "127.0.0.1".into(),
+            port: 3306,
+            user: "agent".into(),
+            password: my_pw,
+            // 故意填服务器上不存在的默认库，验证降级为不带默认库连接仍能刷新。
+            database: "ghost_missing".into(),
+            tunnel: None,
+            proxy: None,
+        };
+        let (cat, _tunnel) = load_catalog(&mysql, None, None).expect("mysql load_catalog");
+        assert!(cat.databases.contains(&"appdb".to_owned()), "{:?}", cat.databases);
+        assert!(!cat.databases.contains(&"mysql".to_owned()), "{:?}", cat.databases);
+
+        let pg = Database {
+            id: "t-pg".into(),
+            name: "t-pg".into(),
+            kind: "postgres".into(),
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "agent".into(),
+            password: pg_pw,
+            database: "postgres".into(),
+            tunnel: None,
+            proxy: None,
+        };
+        let (cat, _tunnel) = load_catalog(&pg, None, Some("appdb")).expect("pg load_catalog");
+        assert!(cat.databases.contains(&"appdb".to_owned()), "{:?}", cat.databases);
+        assert!(!cat.databases.iter().any(|d| d.starts_with("template")), "{:?}", cat.databases);
+        assert!(cat.schemas.contains(&"biz".to_owned()) && cat.schemas.contains(&"public".to_owned()), "{:?}", cat.schemas);
+        assert!(!cat.schemas.iter().any(|s| s.starts_with("pg_")), "{:?}", cat.schemas);
+    }
 
     fn db(tunnel: Option<Tunnel>) -> Database {
         Database {
