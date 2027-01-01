@@ -7,7 +7,7 @@ The main process is written in **Rust** and ships as a single binary with no run
 
 ## Usage
 
-1. Winc → **Settings › Plugins › Add Plugin** → select the `plugin/` folder.
+1. Winc → **Settings › Plugins › Add Plugin** → select the `plugins/javamgr/` folder (run `./build.sh` first to populate `.winc-bin/javamgr`).
 2. Approve the code-plugin activation and the "run any program" permission
    (the plugin launches `java` and `mvn`).
 3. Open the page from the "Java Manager" tab-bar button.
@@ -106,7 +106,7 @@ output, a 5-second grace period does. Starting an already-running project is a n
 
 The MCP server is the same plugin binary started with `--mcp`; there is nothing to configure inside
 Winc. Register it as a stdio server in any MCP client, using an **absolute** binary path (for the
-installed plugin: `~/Library/Application Support/winc/plugins/javamgr/bin/macos/javamgr`, or
+installed plugin: `~/Library/Application Support/winc/plugins/hlr-hoop.javamgr/.winc-bin/javamgr`, or
 `<Winc data dir>\plugins\javamgr\bin\windows\javamgr.exe` on Windows):
 
 ```json

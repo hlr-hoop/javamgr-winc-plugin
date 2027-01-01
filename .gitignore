@@ -10,3 +10,7 @@ __pycache__/
 # Local workspace metadata / logs
 .workbuddy/
 .DS_Store
+
+# 插件本地构建产物（不进 git，发布走 GitHub Actions Release ZIP）
+plugins/javamgr/bin/
+plugins/javamgr/.winc-bin/

@@ -5404,7 +5404,7 @@ mod tests {
         for (id, value) in [
             ("dbf-name", "uat-db"),
             ("dbf-user", "root"),
-            ("dbf-jump", "EDY@172.168.10.75"),
+            ("dbf-jump", "ops@192.0.2.75"),
             ("dbf-tunnel-password-visible", "jump-secret"),
         ] {
             app.handle_message(json!({
@@ -5415,7 +5415,7 @@ mod tests {
         app.handle_click("db-form-save");
         let saved = app.dbs.iter().find(|d| d.name == "uat-db").expect("保存成功");
         let tunnel = saved.tunnel.as_ref().expect("SSH 隧道");
-        assert_eq!(tunnel.jump, "EDY@172.168.10.75");
+        assert_eq!(tunnel.jump, "ops@192.0.2.75");
         assert_eq!(tunnel.password, "jump-secret");
         let on_disk = std::fs::read_to_string(app.data_base().join("databases.json")).unwrap();
         assert!(on_disk.contains("\"password\": \"jump-secret\""));
@@ -5511,9 +5511,9 @@ mod tests {
         }
         let mut app = test_app();
         app.dbs = vec![
-            db("d1", "测试 hwt 主库", "mysql", "172.168.11.194", 3306, "develop"),
-            db("d2", "测试 客调库", "postgres", "172.168.27.56", 54344, "admin"),
-            db("d3", "UAT hwt 主库", "mysql", "172.20.168.38", 8921, "root"),
+            db("d1", "测试订单主库", "mysql", "192.0.2.194", 3306, "develop"),
+            db("d2", "测试 会员库", "postgres", "198.51.100.56", 54344, "admin"),
+            db("d3", "UAT订单主库", "mysql", "203.0.113.38", 8921, "root"),
         ];
         app.active_tab = page::TAB_DB;
         let render = |app: &App| serde_json::to_string(&page::panel_nodes(app, PAGE)).unwrap();
@@ -5535,37 +5535,37 @@ mod tests {
         for needle in ["db-search", "db-kind-filter", "db-search-btn", "db-search-clear"] {
             assert!(all.contains(needle), "缺少 {needle}");
         }
-        assert!(all.contains("d1") && all.contains("d2") && all.contains("d3") || all.contains("测试 hwt 主库"));
+        assert!(all.contains("d1") && all.contains("d2") && all.contains("d3") || all.contains("测试订单主库"));
 
         // 仅输入不过滤；回车提交后按配置名称过滤（子序列忽略大小写）。
-        type_search(&mut app, "hwt");
+        type_search(&mut app, "订单");
         let text = render(&app);
-        assert!(text.contains("测试 客调库"), "未提交前仍显示全部");
-        submit_search(&mut app, "hwt");
+        assert!(text.contains("测试 会员库"), "未提交前仍显示全部");
+        submit_search(&mut app, "订单");
         let text = render(&app);
-        assert!(text.contains("测试 hwt 主库") && text.contains("UAT hwt 主库"), "text={text}");
-        assert!(!text.contains("客调库"));
+        assert!(text.contains("测试订单主库") && text.contains("UAT订单主库"), "text={text}");
+        assert!(!text.contains("会员库"));
         assert!(text.contains("筛选：显示 2 / 3 个数据库配置"));
 
         // 主机 IP 片段与端口数字：点击查询按钮生效。
-        type_search(&mut app, "172.168.27");
+        type_search(&mut app, "198.51.100");
         app.handle_click("db-search-btn");
         let text = render(&app);
-        assert!(text.contains("客调库") && !text.contains("测试 hwt 主库") && !text.contains("UAT hwt 主库"));
+        assert!(text.contains("会员库") && !text.contains("测试订单主库") && !text.contains("UAT订单主库"));
         type_search(&mut app, "54344");
         app.handle_click("db-search-btn");
         let text = render(&app);
-        assert!(text.contains("客调库") && !text.contains("UAT hwt 主库"));
+        assert!(text.contains("会员库") && !text.contains("UAT订单主库"));
         type_search(&mut app, "194");
         app.handle_click("db-search-btn");
         let text = render(&app);
-        assert!(text.contains("测试 hwt 主库") && !text.contains("客调库"));
+        assert!(text.contains("测试订单主库") && !text.contains("会员库"));
 
         // 用户名模糊匹配。
         type_search(&mut app, "devel");
         app.handle_click("db-search-btn");
         let text = render(&app);
-        assert!(text.contains("测试 hwt 主库") && !text.contains("客调库") && !text.contains("UAT hwt 主库"));
+        assert!(text.contains("测试订单主库") && !text.contains("会员库") && !text.contains("UAT订单主库"));
 
         // 无匹配：空状态提示且不渲染卡片。
         type_search(&mut app, "no-such-db");

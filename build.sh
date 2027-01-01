@@ -1,5 +1,5 @@
 #!/bin/sh
-# 构建 javamgr 插件：release 编译 + 测试 + 拷贝二进制到 plugin/bin/。
+# 构建 javamgr 插件：release 编译 + 测试 + 拷贝二进制到 plugins/javamgr/.winc-bin/（与线上插件布局一致）。
 set -e
 cd "$(dirname "$0")/javamgr"
 
@@ -10,17 +10,18 @@ echo "== cargo build --release =="
 cargo build --release
 
 cd ..
-if [ "$(uname)" = "Darwin" ]; then
-    mkdir -p plugin/bin/macos
-    cp javamgr/target/release/winc-javamgr plugin/bin/macos/javamgr
-elif [ "$(uname)" = "Linux" ]; then
-    mkdir -p plugin/bin/linux
-    cp javamgr/target/release/winc-javamgr plugin/bin/linux/javamgr
+BIN_DIR="plugins/javamgr/.winc-bin"
+mkdir -p "$BIN_DIR"
+if [ "$(uname)" = "Windows_NT" ] || [ "${OS:-}" = "Windows_NT" ]; then
+    cp javamgr/target/release/winc-javamgr.exe "$BIN_DIR/javamgr.exe"
+elif [ "$(uname)" = "Darwin" ] || [ "$(uname)" = "Linux" ]; then
+    cp javamgr/target/release/winc-javamgr "$BIN_DIR/javamgr"
+    chmod 755 "$BIN_DIR/javamgr"
 else
-    mkdir -p plugin/bin/windows
-    cp javamgr/target/release/winc-javamgr.exe plugin/bin/windows/javamgr.exe
+    echo "build.sh: 未知平台 $(uname)" >&2
+    exit 1
 fi
 
-echo "== plugin/ =="
-ls -R plugin
+echo "== plugins/javamgr/.winc-bin =="
+ls -la "$BIN_DIR"
 echo "OK"

@@ -2091,7 +2091,7 @@ mod tests {
 
         // 配置跳板机密码时限制只尝试一次密码；askpass 脚本可创建、可执行且不包含明文密码。
         let mut with_password = db(Some(Tunnel {
-            jump: "EDY@172.168.10.75".into(),
+            jump: "ops@192.0.2.75".into(),
             port: 22,
             key: String::new(),
             password: "jump-secret".into(),

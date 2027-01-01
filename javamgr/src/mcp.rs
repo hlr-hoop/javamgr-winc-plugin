@@ -18,7 +18,7 @@ use crate::App;
 const PROTOCOL_VERSION: &str = "2024-11-05";
 /// 服务器信息。
 const SERVER_NAME: &str = "javamgr";
-/// 与 plugin/plugin.json 的版本保持同步。
+/// 与 plugins/javamgr/plugin.json 的版本保持同步。
 const SERVER_VERSION: &str = "0.3.0";
 
 /// 工具清单：名称、说明、入参 schema。

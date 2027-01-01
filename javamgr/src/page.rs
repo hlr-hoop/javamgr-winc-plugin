@@ -933,7 +933,7 @@ pub fn selected_projects(app: &App) -> Vec<String> {
 
 /// 数据库配置是否命中搜索词与类型筛选：
 /// - 搜索词按空白分词，每个词匹配配置名称 / 主机 IP / 用户名（子序列模糊）或端口 / 主机（数字子串）；
-///   例如 `194` 命中 `172.168.11.194` 与 `3306` 不相干，`3306` 命中端口；
+///   例如 `194` 命中 `192.0.2.194` 与 `3306` 不相干，`3306` 命中端口；
 /// - 类型筛选为 `全部` / `mysql` / `postgres`。
 pub fn db_matches(db: &Database, query: &str, kind_filter: &str) -> bool {
     let kind_ok = match kind_filter {

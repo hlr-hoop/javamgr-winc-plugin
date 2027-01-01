@@ -1,0 +1,140 @@
+name: Build and release Winc plugin
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (v<version>, 须与 plugin.json version 一致)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Unit tests
+        working-directory: javamgr
+        run: cargo test --locked
+      - name: Validate plugin.json against Winc schema
+        run: |
+          python3 -m pip install jsonschema
+          python3 - <<'EOF'
+          import json, urllib.request, jsonschema
+          schema = json.load(urllib.request.urlopen("https://winc.si/schema/plugin.schema.json"))
+          manifest = json.load(open("plugins/javamgr/plugin.json", encoding="utf-8"))
+          jsonschema.validate(manifest, schema)
+          print("plugin.json schema OK")
+          EOF
+
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { platform: macos-x64, os: macos-latest, target: x86_64-apple-darwin }
+          - { platform: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { platform: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { platform: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - { platform: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust target
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}" --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "javamgr"
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        working-directory: javamgr
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Package ZIP
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          name="javamgr"
+          ext=""
+          if [[ "$PLATFORM" == windows-* ]]; then
+            ext=".exe"
+          fi
+          mkdir -p stage
+          cp "javamgr/target/$TARGET/release/$name$ext" "stage/$name$ext"
+          if [[ "$PLATFORM" == windows-* ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath 'javamgr-$PLATFORM.zip'"
+          else
+            (cd stage && zip -q -r "../javamgr-$PLATFORM.zip" .)
+            unzip -Z "javamgr-$PLATFORM.zip" "$name" | grep -q '^-rwx' || {
+              echo "archive lost executable bit on $name" >&2
+              exit 1
+            }
+          fi
+          ls -lh "javamgr-$PLATFORM.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: javamgr-${{ matrix.platform }}
+          path: javamgr-${{ matrix.platform }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: javamgr-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and record binaries into plugin.json
+        run: python3 scripts/binaries.py "$TAG" --dist dist
+      - name: Commit updated manifest to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main
+          if git diff --quiet -- plugins/javamgr/plugin.json; then
+            echo "manifest already up to date"
+          else
+            git add plugins/javamgr/plugin.json
+            git commit -m "chore(javamgr): record $TAG binaries"
+            git push origin HEAD:main
+          fi
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip --clobber
+          elif gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" dist/*.zip --title "Java Manager $TAG" --generate-notes
+          else
+            gh release create "$TAG" dist/*.zip --title "Java Manager $TAG" --generate-notes --target "$GITHUB_SHA"
+          fi

@@ -124,9 +124,9 @@
 ### 前置条件
 
 - 二进制路径（任选其一，必须是**绝对路径**，MCP 客户端的工作目录不可控）：
-  - 已安装插件：`~/Library/Application Support/winc/plugins/javamgr/bin/macos/javamgr`
+  - 已安装插件：`~/Library/Application Support/winc/plugins/hlr-hoop.javamgr/.winc-bin/javamgr`
     （Windows 为 `<Winc 数据目录>\plugins\javamgr\bin\windows\javamgr.exe`，Linux 为
-    `.../plugins/javamgr/bin/linux/javamgr`，以实际安装位置为准）
+    `.../plugins/hlr-hoop.javamgr/.winc-bin/javamgr`，以实际安装位置为准）
   - 仓库构建产物：`javamgr/target/release/winc-javamgr`
 - 启动参数必须是 `--mcp`（缺省则按 Winc 代码插件协议运行，等不到宿主握手）
 - 环境变量：MCP 进程不经过 Winc 的 `initialize`，**读不到面板插件设置里的默认 JDK / Maven
@@ -198,7 +198,7 @@ printf '%s\n' \
 
 输出里应出现 `"name":"javamgr"` 与 `"tools":[...]`（34 个）；stdin 关闭后进程立即干净退出。
 端到端回归可跑：
-- `python3 -I scripts/mcp_smoke.py plugin/bin/macos/javamgr`（协议层 + 面板同步冒烟）
+- `python3 -I scripts/mcp_smoke.py plugins/javamgr/.winc-bin/javamgr`（协议层 + 面板同步冒烟）
 - `python3 -I scripts/mcp_stability.py <二进制> <套件...>`（协议层 + 19 个原有工具的 259 场景稳定性套件）
 - `python3 scripts/mcp_tools_e2e.py [二进制]`（**34 个工具逐项真实调用**，125 项断言：真实 Java 进程 +
   本地假 Redis / 假 Elasticsearch / 假 mvn，含 wait_project 日志/端口/退出、JVM 诊断、5 引擎数据库、
@@ -393,7 +393,7 @@ cd <jar 所在目录> && <java> <JVM 参数> -jar <jar> <程序参数>
 
 ## 使用
 
-1. Winc → **设置 › 插件 › 添加插件** → 选本目录的 `plugin/` 文件夹
+1. Winc → **设置 › 插件 › 添加插件** → 选本目录的 `plugins/javamgr/` 文件夹（若用源码本地开发，先执行 `./build.sh` 生成 `.winc-bin/javamgr`）
 2. 同意「代码插件激活」与「启动任意程序」权限（插件要运行 java / mvn）
 3. 工具栏点「Java 管理器」打开页面
 4. 「注册 jar」选一个可执行 jar（如 Spring Boot fat jar）→「启动」
@@ -407,24 +407,20 @@ cd <jar 所在目录> && <java> <JVM 参数> -jar <jar> <程序参数>
 cd javamgr
 cargo build --release
 cargo test
-cp target/release/winc-javamgr ../plugin/bin/macos/javamgr   # macOS arm64
+cp target/release/winc-javamgr ../plugins/javamgr/.winc-bin/javamgr   # macOS / Linux（Windows 拷 javamgr.exe）
 ```
 
 或直接跑 `./build.sh`（release 构建 + 测试 + 拷贝二进制 + 校验清单）。
 
 同步到已安装的 Winc 插件目录用 `./scripts/install.sh`（原子替换 + 安装前启动校验）。
-**不要**直接往 `bin/macos/javamgr` 原地覆盖写：那会改写正在被 Winc 加载的 inode，内核页校验
+**不要**直接往 `.winc-bin/javamgr` 原地覆盖写：那会改写正在被 Winc 加载的 inode，内核页校验
 code signature 失败（`CODESIGNING / Invalid Page`）会把进程 SIGKILL，面板随之打不开。
 
 ## 跨平台
 
-`plugin.json` 的 `main.commands` 已声明三个平台，对应二进制放在：
-
-- `plugin/bin/macos/javamgr`（本机已构建，arm64）
-- `plugin/bin/linux/javamgr`（在 Linux 上 `cargo build --release` 后拷入）
-- `plugin/bin/windows/javamgr.exe`（在 Windows 上构建后拷入；杀树走 `taskkill`）
-
-没有对应平台的二进制时，该平台安装会在启动阶段报「程序缺失」，其余声明式部分不受影响。
+`plugin.json` 的 `main.command` 指向 `${plugin:dir}/.winc-bin/javamgr`（Windows 为 `javamgr.exe`）。
+从 Winc Registry 或 Git URL 安装时，Winc 会按 `main.binaries` 从本仓库对应 GitHub Release 下载当前平台 ZIP 并校验 SHA-256 后解压到 `.winc-bin/`。
+本地开发时直接运行 `./build.sh`，会把当前平台二进制拷到 `plugins/javamgr/.winc-bin/`（该目录已 gitignore，不进源码仓库）。
 
 ## 插件设置
 
@@ -447,7 +443,7 @@ code signature 失败（`CODESIGNING / Invalid Page`）会把进程 SIGKILL，�
 4. 接管判活在 Windows 上保守视为存活（不误删记录、不重复启动），停止走面板显式操作。
 5. 面板节点数受 Winc 页面上限约束；项目数很大时建议分批管理。
 6. 页面加宽（`winc/render` 的 `width: "wide"`）在原版 Winc 0.4.0 受 `MAX_WIDTH` 限制，需运行
-   打了 `wide` 去上限补丁的本地构建（见 `../winc-backup/` 与 `../install-patched-winc.sh`）才完全生效。
+   打了 `wide` 去上限补丁的本地 Winc 构建才完全生效（未打补丁时宽度上限由宿主控制）。
 
 ## 目录
 
@@ -466,6 +462,6 @@ javamgr/          Rust 主进程 crate
   src/audit.rs      MCP 调用审计（JSONL、脱敏、轮转）
   src/page.rs       面板节点树构造
   src/main.rs       事件循环与全部操作
-plugin/           可安装的插件目录（含编译产物）
+plugins/javamgr/  可发布的插件目录（plugin.json、LICENSE、README、locales；.winc-bin 为本地构建产物）
 build.sh          一键构建 + 测试 + 装配
 ```

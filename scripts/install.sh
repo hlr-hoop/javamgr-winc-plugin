@@ -11,17 +11,17 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 case "$(uname)" in
   Darwin)
-    SRC="$ROOT/plugin/bin/macos/javamgr"
-    DST_DIR="$HOME/Library/Application Support/winc/plugins/javamgr/bin/macos"
+    SRC="$ROOT/plugins/javamgr/.winc-bin/javamgr"
+    DST_DIR="$HOME/Library/Application Support/winc/plugins/hlr-hoop.javamgr/.winc-bin"
     DST="$DST_DIR/javamgr"
     ;;
   Linux)
-    SRC="$ROOT/plugin/bin/linux/javamgr"
-    DST_DIR="$HOME/.local/share/winc/plugins/javamgr/bin/linux"
+    SRC="$ROOT/plugins/javamgr/.winc-bin/javamgr"
+    DST_DIR="$HOME/.local/share/winc/plugins/hlr-hoop.javamgr/.winc-bin"
     DST="$DST_DIR/javamgr"
     ;;
   *)
-    echo "install.sh: 当前平台 ($(uname)) 未定义 winc 插件目录，请手动拷贝 $ROOT/plugin/bin/windows/javamgr.exe" >&2
+    echo "install.sh: 当前平台 ($(uname)) 未定义 winc 插件目录，请手动拷贝 $ROOT/plugins/javamgr/.winc-bin/javamgr.exe 到目标插件 .winc-bin 目录" >&2
     exit 1
     ;;
 esac
