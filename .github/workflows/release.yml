@@ -73,20 +73,25 @@ jobs:
         run: |
           set -euo pipefail
           name="javamgr"
+          src_name="winc-javamgr"
           ext=""
           if [[ "$PLATFORM" == windows-* ]]; then
             ext=".exe"
           fi
           mkdir -p stage
-          cp "javamgr/target/$TARGET/release/$name$ext" "stage/$name$ext"
+          cp "javamgr/target/$TARGET/release/$src_name$ext" "stage/$name$ext"
           if [[ "$PLATFORM" == windows-* ]]; then
             pwsh -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath 'javamgr-$PLATFORM.zip'"
           else
             (cd stage && zip -q -r "../javamgr-$PLATFORM.zip" .)
-            unzip -Z "javamgr-$PLATFORM.zip" "$name" | grep -q '^-rwx' || {
-              echo "archive lost executable bit on $name" >&2
-              exit 1
-            }
+            perms=$(unzip -Z "javamgr-$PLATFORM.zip" "$name")
+            case "$perms" in
+              -rwx*) ;;
+              *)
+                echo "archive lost executable bit on $name: $perms" >&2
+                exit 1
+                ;;
+            esac
           fi
           ls -lh "javamgr-$PLATFORM.zip"
       - uses: actions/upload-artifact@v4
