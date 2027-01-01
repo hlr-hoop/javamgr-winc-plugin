@@ -53,8 +53,13 @@ pub fn parse_log(input: &str) -> Result<ParsedSql, String> {
                 && !line.contains("<==")
                 && !looks_like_log_header(line)
             {
-                raw.push('\n');
-                raw.push_str(line.trim_end_matches('\r'));
+                if raw.trim().is_empty() {
+                    raw.clear();
+                    raw.push_str(line.trim());
+                } else {
+                    raw.push('\n');
+                    raw.push_str(line.trim_end_matches('\r'));
+                }
                 block.extra_param_lines += 1;
             }
             continue;
@@ -195,8 +200,12 @@ fn parse_parameters(raw: &str) -> Vec<(String, String)> {
 /// 判断已收集的参数文本是否已闭合到完整的参数列表（最后一个参数以 `(类型)` 结束且无残余内容）。
 fn params_complete(raw: &str) -> bool {
     let s = raw.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("(no parameters)") || s.eq_ignore_ascii_case("none") {
+    if s.eq_ignore_ascii_case("(no parameters)") || s.eq_ignore_ascii_case("none") {
         return true;
+    }
+    // `==> Parameters:` 后可能直接换行、参数写在下一行，此时首段为空不代表参数已结束。
+    if s.is_empty() {
+        return false;
     }
     let (_, last_after) = scan_parameters(s);
     last_after > 0 && s[last_after..].trim().is_empty()
@@ -695,6 +704,34 @@ mod tests {
         assert_eq!(r.sql, "SELECT ? FROM t", "参数未闭合到 (类型) 时不瞎猜，保留 ?");
         assert!(!r.sql.contains("Total"), "标记行不并入参数值");
         assert_eq!(r.warnings.len(), 1);
+    }
+
+
+    #[test]
+    fn parameters_on_next_line_after_colon_are_parsed() {
+        // 情况 1：Parameters: 后为空，OK 和 18 在下一行
+        let log1 = "==> Preparing: SELECT * FROM user WHERE name = ? AND age = ?\n==> Parameters: \nOK(String), 18(Integer)";
+        let r = parse_log(log1).unwrap();
+        assert_eq!(r.sql, "SELECT * FROM user WHERE name = 'OK' AND age = 18", "{r:?}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+        // 情况 2：Parameters: 后紧跟换行（无尾随空格），参数在下一行，后面还跟着业务日志
+        let log2 = "==> Preparing: SELECT id FROM user WHERE name=? AND age=?\n==> Parameters:\nOK(String), 18(Integer)\n2026-01-01 12:00:00 INFO select finished";
+        let r2 = parse_log(log2).unwrap();
+        assert_eq!(r2.sql, "SELECT id FROM user WHERE name='OK' AND age=18", "{r2:?}");
+        assert!(r2.warnings.is_empty());
+
+        // 情况 3：第一个参数在 Parameters 行尾、第二个参数折到下一行（逗号结尾）
+        let log3 = "==> Preparing: SELECT id FROM user WHERE name=? AND age=?\n==> Parameters: OK(String),\n18(Integer)";
+        let r3 = parse_log(log3).unwrap();
+        assert_eq!(r3.sql, "SELECT id FROM user WHERE name='OK' AND age=18", "{r3:?}");
+    }
+
+    #[test]
+    fn multiline_value_preserves_blank_lines_inside_value() {
+        let log = "==> Preparing: UPDATE t SET remark=? WHERE id=?\n==> Parameters: 第一行\n\n第三行OK(String), 18(Integer)";
+        let r = parse_log(log).unwrap();
+        assert_eq!(r.sql, "UPDATE t SET remark='第一行\n\n第三行OK' WHERE id=18", "{r:?}");
     }
 
     #[test]
