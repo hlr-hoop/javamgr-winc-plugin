@@ -29,33 +29,33 @@
     "binaries": {
       "macos-arm64": {
         "url": "https://github.com/hlr-hoop/javamgr-winc-plugin/releases/download/v0.3.0/javamgr-macos-arm64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "ee7065742097045455d9f518b6e75519375b5aa6f698cf87634975c9afe6633e",
+        "size": 1403302
       },
       "macos-x64": {
         "url": "https://github.com/hlr-hoop/javamgr-winc-plugin/releases/download/v0.3.0/javamgr-macos-x64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "3a21e3470ee64f76a789b6d3b35cc484e0bcb2be144be90c1b64cf06769787c0",
+        "size": 1516615
       },
       "linux-arm64": {
         "url": "https://github.com/hlr-hoop/javamgr-winc-plugin/releases/download/v0.3.0/javamgr-linux-arm64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "c85714d132d953b1d5023c659310c87af9f136a3dc87e2525027e277c021194e",
+        "size": 1498504
       },
       "linux-x64": {
         "url": "https://github.com/hlr-hoop/javamgr-winc-plugin/releases/download/v0.3.0/javamgr-linux-x64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "5a2aaf0b0bde68fa0873c0ad910047af5611fba3945b8a79830e99e171e36ed7",
+        "size": 1578540
       },
       "windows-arm64": {
         "url": "https://github.com/hlr-hoop/javamgr-winc-plugin/releases/download/v0.3.0/javamgr-windows-arm64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "7b78dd1fba823d7431b5ac3e9c4960ca2d4c9ca5444a020c6b1d33785d424fee",
+        "size": 1459362
       },
       "windows-x64": {
         "url": "https://github.com/hlr-hoop/javamgr-winc-plugin/releases/download/v0.3.0/javamgr-windows-x64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size": 1
+        "sha256": "a16e7220fc37c1a86ca577d07d178b8c708c7bb1cfdbba4de142ecd5f90f1b36",
+        "size": 1531237
       }
     }
   },
