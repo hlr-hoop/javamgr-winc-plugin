@@ -208,15 +208,18 @@ printf '%s\n' \
   （或别名 `args`）指定本次构建参数，缺省使用项目 `build_args`（项目为空时回落全局构建参数
   `clean package -DskipTests`）；显式空/空白参数报错。与 `run_tests`、面板「构建」按钮共用互斥
   （同一项目同时只运行一个 Maven 进程，构建/测试互斥）；成功返回 `started` / `buildArgs` /
-  `state`（`building`），并写 `mcp-signal.json`（`kind: "build"`）让面板自动切换到该项目的
-  **启动日志视图**；构建输出用 `read_logs` / `wait_project` 轮询或等待。
+  `state`（`building`），并写 `mcp-signal.json`（`kind: "build"`）；面板在「Java 管理」Tab 时
+  自动切换到该项目的**启动日志视图**（在其它 Tab 时只提示、不切换）；构建输出用 `read_logs` /
+  `wait_project` 轮询或等待。
 
 - `run_tests`：运行单元测试（`mvn <测试参数>`）。测试配置直接由本次调用的 `testArgs`（或 `args`）
   决定（缺省 `test`），**不读取面板手动设置**且不影响面板「测试」按钮；成功启动后返回
   `started` / `alreadyRunning` / `runId` / `testArgs` / `state`；测试已在运行时重复触发复用当前运行
   （`started=false, alreadyRunning=true`，返回原 `runId` 与参数）；显式空白参数报错且不写信号。
-  MCP 触发 `start_project` / `build_project` / `run_tests` 后，面板自动切换到对应项目的**启动日志视图** /
-  该次**测试日志视图**（失败调用不切换）。
+  MCP 触发 `start_project` / `restart_project` / `build_project` / `run_tests` 后，**仅当面板当前在
+  「Java 管理」Tab** 时自动展开对应项目的**启动日志视图** / 该次**测试日志视图**（失败调用不切换）；
+  面板在「数据库配置」「MCP 审计」等其它 Tab 时不切 Tab、不展开日志、不动当前模态/过滤状态，只刷新
+  后台数据并提示「当前在其它 Tab，未切换日志视图」。
 - 面板点「测试」后同样自动展开并切到该次**测试日志视图**。单元测试同时写运行记录
   `tests/<id>.json` 与专用测试日志 `logs/<id>.test.log`；项目卡片「测试日志」按钮与日志区
   「启动日志 / 测试日志」按钮可随时切换双视图（头部显示状态、来源、mvn 参数与 runId；

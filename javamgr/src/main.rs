@@ -617,8 +617,10 @@ impl App {
             .is_some_and(|java| java.adopted)
     }
 
-    /// 消费 MCP 写入的 UI 信号：启动 → 启动日志视图，构建 → 启动日志视图，
-    /// 单元测试 → 测试日志视图。
+    /// 消费 MCP 写入的 UI 信号：启动 / 重启 / 构建 → 启动日志视图，单元测试 → 测试日志视图。
+    /// 仅在面板当前位于「Java 管理」Tab 时切换视图并展开日志；在数据库 / MCP 审计等
+    /// 其它 Tab 时只做后台数据刷新（接管启动记录、重载测试记录）并提示，不切 Tab、
+    /// 不展开日志（不打断用户当前操作）。
     /// 同一条信号（seq 相同）只处理一次；目标项目不存在或未知动作时忽略。
     fn poll_mcp_signal(&mut self) {
         if self.headless {
@@ -639,32 +641,44 @@ impl App {
         else {
             return;
         };
+        let (mode, done, switched) = match signal.kind.as_str() {
+            "start" => (
+                LogMode::Runtime,
+                format!("MCP 已启动「{project}」"),
+                "已切换到启动日志视图",
+            ),
+            "restart" => (
+                LogMode::Runtime,
+                format!("MCP 已重启「{project}」"),
+                "已切换到启动日志视图",
+            ),
+            "test" => (
+                LogMode::Test,
+                format!("MCP 已触发「{project}」单元测试"),
+                "已切换到测试日志视图",
+            ),
+            "build" => (
+                LogMode::Runtime,
+                format!("MCP 已触发「{project}」构建"),
+                "已切换到启动日志视图",
+            ),
+            _ => return,
+        };
+        // 数据刷新与当前 Tab 无关，始终执行。
         match signal.kind.as_str() {
-            "start" => {
-                self.adopt_running_records();
-                self.switch_log_view(&signal.project, LogMode::Runtime);
-                self.notify(
-                    &format!("MCP 已启动「{project}」，已切换到启动日志视图"),
-                    false,
-                );
-            }
-            "test" => {
-                self.reload_test_records();
-                self.switch_log_view(&signal.project, LogMode::Test);
-                self.notify(
-                    &format!("MCP 已触发「{project}」单元测试，已切换到测试日志视图"),
-                    false,
-                );
-            }
-            "build" => {
-                self.switch_log_view(&signal.project, LogMode::Runtime);
-                self.notify(
-                    &format!("MCP 已触发「{project}」构建，已切换到启动日志视图"),
-                    false,
-                );
-            }
+            "start" | "restart" => self.adopt_running_records(),
+            "test" => self.reload_test_records(),
             _ => {}
         }
+        if self.active_tab != page::TAB_JAVA {
+            self.notify(
+                &format!("{done}（当前在其它 Tab，未切换日志视图）"),
+                false,
+            );
+            return;
+        }
+        self.switch_log_view(&signal.project, mode);
+        self.notify(&format!("{done}，{switched}"), false);
     }
 
     /// 切换到指定项目的日志视图：回到 Java 管理 Tab、打开该项目日志区并选中对应视图，
@@ -5534,9 +5548,10 @@ mod tests {
         }
     }
 
-    /// MCP 信号驱动页面切换：start → 启动日志视图，test → 测试日志视图；
-    /// 重复序号只处理一次，未知动作/项目忽略，headless（MCP 进程自身）不消费；
-    /// 测试运行记录在另一侧完成后重载会刷新日志视图头部状态。
+    /// MCP 信号驱动页面切换：start / restart / build → 启动日志视图，test → 测试日志视图；
+    /// 仅在面板位于「Java 管理」Tab 时切换并展开日志，在数据库 / 审计等其它 Tab 时只刷新数据
+    /// 并提示未切换（不打断当前操作）；重复序号只处理一次，未知动作/项目忽略，
+    /// headless（MCP 进程自身）不消费；测试运行记录在另一侧完成后重载会刷新日志视图头部状态。
     #[test]
     fn mcp_signal_switches_views_and_refreshes_test_status() {
         let (mut app, out) = test_app_with_out();
@@ -5561,7 +5576,9 @@ mod tests {
         app.log_file_stamps.insert("test:p1".into(), Some((1, 2)));
 
         let base = app.data_base();
-        // 1) 启动信号：切回 Java Tab、打开 p1 启动日志视图，清掉旧模态/过滤/暂停，p2 的展开状态不动。
+        let out_text = || String::from_utf8(out.lock().unwrap().clone()).unwrap();
+
+        // 1) 数据库 Tab 收到启动信号：不切 Tab、不展开日志、保留模态/过滤/暂停。
         bridge::save_signal(
             &base,
             &bridge::UiSignal {
@@ -5574,6 +5591,59 @@ mod tests {
         .unwrap();
         app.poll_mcp_signal();
         assert_eq!(app.last_mcp_signal, Some(10));
+        assert_eq!(app.active_tab, page::TAB_DB, "其它 Tab 不切回 Java 管理页");
+        assert!(!app.log_open.contains("p1"), "其它 Tab 不展开日志");
+        assert!(app.log_open.contains("p2"), "p2 的展开状态不受影响");
+        assert_eq!(app.log_modal.as_deref(), Some("p1"), "不动当前模态视图");
+        assert!(app.log_ui.contains_key("p1"), "不清旧过滤/暂停状态");
+        assert!(app.log_file_stamps.contains_key("test:p1"));
+        assert_eq!(app.log_mode_of("p1"), LogMode::Runtime, "不改日志视图模式");
+        assert!(!app.dirty, "其它 Tab 收到信号不触发重绘");
+        let text = out_text();
+        assert!(
+            text.contains("MCP 已启动「jar-a」（当前在其它 Tab，未切换日志视图）"),
+            "out={text}"
+        );
+        assert!(!text.contains("已切换到启动日志视图"), "未切换到日志视图");
+
+        // 2) 审计 Tab 收到单元测试信号：同样不切 Tab、不展开日志。
+        app.active_tab = page::TAB_AUDIT;
+        bridge::save_signal(
+            &base,
+            &bridge::UiSignal {
+                seq: 11,
+                kind: "test".into(),
+                project: "p1".into(),
+                run_id: Some("run-7".into()),
+            },
+        )
+        .unwrap();
+        app.poll_mcp_signal();
+        assert_eq!(app.last_mcp_signal, Some(11));
+        assert_eq!(app.active_tab, page::TAB_AUDIT);
+        assert!(!app.log_open.contains("p1"));
+        assert_eq!(app.log_mode_of("p1"), LogMode::Runtime, "不改日志视图模式");
+        let text = out_text();
+        assert!(
+            text.contains("MCP 已触发「jar-a」单元测试（当前在其它 Tab，未切换日志视图）"),
+            "out={text}"
+        );
+
+        // 3) 回到 Java 管理页后收到启动信号：打开 p1 启动日志视图，清掉旧模态/过滤/暂停，
+        //    p2 的展开状态不动。
+        app.active_tab = page::TAB_JAVA;
+        bridge::save_signal(
+            &base,
+            &bridge::UiSignal {
+                seq: 12,
+                kind: "start".into(),
+                project: "p1".into(),
+                run_id: None,
+            },
+        )
+        .unwrap();
+        app.poll_mcp_signal();
+        assert_eq!(app.last_mcp_signal, Some(12));
         assert_eq!(app.active_tab, page::TAB_JAVA);
         assert_eq!(app.log_mode_of("p1"), LogMode::Runtime);
         assert!(app.log_open.contains("p1") && app.log_open.contains("p2"));
@@ -5581,18 +5651,18 @@ mod tests {
         assert!(!app.log_ui.contains_key("p1"), "旧过滤/暂停状态被清掉");
         assert!(!app.log_file_stamps.contains_key("test:p1"));
         assert!(app.log_dirty && app.dirty);
-        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let text = out_text();
         assert!(
             text.contains("MCP 已启动「jar-a」，已切换到启动日志视图"),
             "out={text}"
         );
 
-        // 2) 同一 seq 重复轮询（即使界面被手动改成测试视图）不再触发切换。
+        // 4) 同一 seq 重复轮询（即使界面被手动改成测试视图）不再触发切换。
         app.open_log_mode("p1", LogMode::Test);
         app.poll_mcp_signal();
         assert_eq!(app.log_mode_of("p1"), LogMode::Test, "相同 seq 只处理一次");
 
-        // 3) 单元测试信号：切到测试日志视图并展示该次测试记录与输出。
+        // 5) 单元测试信号（Java 管理页）：切到测试日志视图并展示该次测试记录与输出。
         bridge::save_test_record(
             &base,
             &test_record("run-7", "p1", "test -Dtest=DemoTest", "mcp", "running"),
@@ -5604,7 +5674,7 @@ mod tests {
         bridge::save_signal(
             &base,
             &bridge::UiSignal {
-                seq: 11,
+                seq: 13,
                 kind: "test".into(),
                 project: "p1".into(),
                 run_id: Some("run-7".into()),
@@ -5623,10 +5693,10 @@ mod tests {
         let tree = serde_json::to_string(&page::panel_nodes(&app, PAGE)).unwrap();
         assert!(tree.contains("当前：测试日志视图（最近一次单元测试输出）"));
         assert!(tree.contains("收起测试日志"));
-        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let text = out_text();
         assert!(text.contains("MCP 已触发「jar-a」单元测试，已切换到测试日志视图"));
 
-        // 4) 另一侧测试结束：记录落盘更新，面板重载后标记日志刷新并更新头部状态。
+        // 6) 另一侧测试结束：记录落盘更新，面板重载后标记日志刷新并更新头部状态。
         bridge::save_test_record(
             &base,
             &bridge::TestRecord {
@@ -5652,11 +5722,11 @@ mod tests {
         app.reload_test_records();
         assert!(!app.log_dirty && !app.dirty, "记录未变化时不触发多余渲染");
 
-        // 5) 未知项目 / 未知动作：只推进序号，不切换视图。
+        // 7) 未知项目 / 未知动作：只推进序号，不切换视图。
         bridge::save_signal(
             &base,
             &bridge::UiSignal {
-                seq: 12,
+                seq: 14,
                 kind: "start".into(),
                 project: "ghost".into(),
                 run_id: None,
@@ -5664,12 +5734,12 @@ mod tests {
         )
         .unwrap();
         app.poll_mcp_signal();
-        assert_eq!(app.last_mcp_signal, Some(12));
+        assert_eq!(app.last_mcp_signal, Some(14));
         assert_eq!(app.log_mode_of("p1"), LogMode::Test);
         bridge::save_signal(
             &base,
             &bridge::UiSignal {
-                seq: 13,
+                seq: 15,
                 kind: "mystery".into(),
                 project: "p1".into(),
                 run_id: None,
@@ -5677,16 +5747,16 @@ mod tests {
         )
         .unwrap();
         app.poll_mcp_signal();
+        assert_eq!(app.last_mcp_signal, Some(15));
         assert_eq!(app.log_mode_of("p1"), LogMode::Test, "未知动作忽略");
 
-        // 6) 构建信号：切回 Java Tab 并打开启动日志视图（构建输出并入项目日志）。
-        app.active_tab = page::TAB_DB;
+        // 8) 构建信号（Java 管理页）：切到启动日志视图并清空卡片搜索。
         app.open_log_mode("p1", LogMode::Test);
         app.proj_query = "stale-filter".into();
         bridge::save_signal(
             &base,
             &bridge::UiSignal {
-                seq: 14,
+                seq: 16,
                 kind: "build".into(),
                 project: "p1".into(),
                 run_id: None,
@@ -5694,20 +5764,39 @@ mod tests {
         )
         .unwrap();
         app.poll_mcp_signal();
-        assert_eq!(app.last_mcp_signal, Some(14));
+        assert_eq!(app.last_mcp_signal, Some(16));
         assert_eq!(app.active_tab, page::TAB_JAVA);
         assert_eq!(app.log_mode_of("p1"), LogMode::Runtime, "构建信号切到启动日志视图");
         assert!(app.proj_query.is_empty(), "切视图时清空卡片搜索");
-        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let text = out_text();
         assert!(text.contains("MCP 已触发「jar-a」构建，已切换到启动日志视图"), "out={text}");
 
-        // 7) headless（MCP 进程自身）不消费 UI 信号。
+        // 9) 重启信号（Java 管理页）：同样切到启动日志视图，提示改为“已重启”。
+        app.open_log_mode("p1", LogMode::Test);
+        bridge::save_signal(
+            &base,
+            &bridge::UiSignal {
+                seq: 17,
+                kind: "restart".into(),
+                project: "p1".into(),
+                run_id: None,
+            },
+        )
+        .unwrap();
+        app.poll_mcp_signal();
+        assert_eq!(app.last_mcp_signal, Some(17));
+        assert_eq!(app.log_mode_of("p1"), LogMode::Runtime, "重启信号切到启动日志视图");
+        assert!(app.log_open.contains("p1"));
+        let text = out_text();
+        assert!(text.contains("MCP 已重启「jar-a」，已切换到启动日志视图"), "out={text}");
+
+        // 10) headless（MCP 进程自身）不消费 UI 信号。
         app.open_log_mode("p1", LogMode::Runtime);
         app.headless = true;
         bridge::save_signal(
             &base,
             &bridge::UiSignal {
-                seq: 15,
+                seq: 18,
                 kind: "test".into(),
                 project: "p1".into(),
                 run_id: None,
@@ -5716,7 +5805,7 @@ mod tests {
         .unwrap();
         app.poll_mcp_signal();
         assert_eq!(app.log_mode_of("p1"), LogMode::Runtime);
-        assert_eq!(app.last_mcp_signal, Some(14));
+        assert_eq!(app.last_mcp_signal, Some(17));
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -6276,6 +6365,51 @@ mod tests {
         let proc = app.slots["p1"].test.clone().expect("默认测试进程");
         procman::kill_tree(&proc);
         app.handle_exit(proc.pid, 0);
+        let _ = std::fs::remove_dir_all(&fixture);
+        let _ = std::fs::remove_dir_all(app.data_base());
+    }
+
+    /// MCP restart_project 写 "restart" 信号（面板在 Java 管理页时切到启动日志视图）。
+    #[cfg(unix)]
+    #[test]
+    fn mcp_restart_project_writes_restart_signal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = std::env::temp_dir().join(format!("winc-restart-signal-{}", new_id()));
+        let bin = fixture.join("jdk").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("java");
+        std::fs::write(&script, "#!/bin/sh\nsleep 4\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let jar = fixture.join("app.jar");
+        std::fs::write(&jar, b"jar").unwrap();
+
+        let (mut app, out) = test_app_with_out();
+        app.headless = true;
+        let mut project = test_project("p1", "jar-a");
+        project.jdk = fixture.join("jdk").display().to_string();
+        project.jar = jar;
+        app.store.save(&[project]).unwrap();
+        app.reload_projects();
+
+        crate::mcp::handle_message(
+            &mut app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "restart_project", "arguments": { "project": "p1" } }
+            }),
+        );
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("restarting") && text.contains("true"), "out={text}");
+        let signal = bridge::load_signal(&app.data_base()).expect("重启信号已写入");
+        assert_eq!(signal.kind, "restart");
+        assert_eq!(signal.project, "p1");
+
+        if let Some(java) = app.slots.get("p1").and_then(|slot| slot.java.as_ref()) {
+            procman::kill_tree(java);
+        }
         let _ = std::fs::remove_dir_all(&fixture);
         let _ = std::fs::remove_dir_all(app.data_base());
     }

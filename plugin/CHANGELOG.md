@@ -17,7 +17,8 @@
 - **修复（MCP 阻塞工具事件泵）**：主循环改为由 `App::next_event/attach_events` 驱动，`wait_project` 轮询期间调用 `App::pump_events()` 处理积压的 `Output` / `Exited`（日志实时入内存并落盘、进程退出清理槽位，MCP 新消息/关 stdin/Reload 延后按序处理）；修复 MCP 模式下调用阻塞工具期间事件循环被卡住导致「`wait_project` 等日志子串基本必然超时、日志不落盘、构建/测试状态不推进」的缺陷
 - **修复（`wait_project` untilExit 目标）**：项目 java 同时在跑时，`untilExit` 优先等构建 / 测试进程结束（`build → test → java`），不再误盯常驻的 java 进程导致永远等不到
 - **新增全工具端到端测试脚本** `scripts/mcp_tools_e2e.py`：33 个工具逐项真实调用、118 项断言（真实 Java 进程监听端口 + 假 Redis/ES/mvn + 假 surefire 报告），覆盖协议层、P0 闭环、JVM 诊断、5 引擎数据库、Redis/ES 协议与审计脱敏；全部写临时目录
-- **回归**：`cargo test` 101 passed（新增落盘开关、审计 Tab、事件泵、卡片按页面宽度重排四条用例）；`scripts/mcp_tools_e2e.py` **118/118 PASS**；`scripts/mcp_stability.py` 20 个套件 259 场景全部 PASS（修正 Linux 夹具数据目录：子进程设 `XDG_DATA_HOME` 指向夹具的 `Library/Application Support`；更新引擎错误文案断言与 33 工具清单断言）；端到端验证 Redis/ES（本地假 RESP2/HTTP 服务端）与审计脱敏全部通过
+- **MCP 信号策略**：`restart_project` 新增 `restart` 信号（在 Java 管理页时切到启动日志视图并提示「MCP 已重启…」）；面板位于「数据库配置」「MCP 审计」等其它 Tab 时，启动 / 重启 / 构建 / 单元测试信号一律不切 Tab、不展开日志、不关闭放大视图、不清关键字过滤与暂停状态，只后台刷新数据并提示「当前在其它 Tab，未切换日志视图」；工具描述与返回值说明同步标注「面板在 Java 管理页时自动切换」
+- **回归**：`cargo test` 102 passed（新增落盘开关、审计 Tab、事件泵、卡片按页面宽度重排、MCP 重启信号五条用例）；`scripts/mcp_tools_e2e.py` **118/118 PASS**；`scripts/mcp_stability.py` 20 个套件 259 场景全部 PASS（修正 Linux 夹具数据目录：子进程设 `XDG_DATA_HOME` 指向夹具的 `Library/Application Support`；更新引擎错误文案断言与 33 工具清单断言）；端到端验证 Redis/ES（本地假 RESP2/HTTP 服务端）与审计脱敏全部通过
 
 ## 0.2.0
 

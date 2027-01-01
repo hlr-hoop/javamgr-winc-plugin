@@ -31,7 +31,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
     ),
     (
         "start_project",
-        "启动一个项目（java -jar，幂等：已在运行时返回当前 PID）",
+        "启动一个项目（java -jar，幂等：已在运行时返回当前 PID）；面板在 Java 管理页时自动切换到该项目的启动日志视图",
         json!({
             "type": "object",
             "properties": { "project": { "type": "string", "description": "项目 id 或名称（支持唯一前缀）" } },
@@ -49,7 +49,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
     ),
     (
         "restart_project",
-        "重启一个项目（先杀树再启动，原子组合）",
+        "重启一个项目（先杀树再启动，原子组合）；面板在 Java 管理页时自动切换到该项目的启动日志视图",
         json!({
             "type": "object",
             "properties": { "project": { "type": "string" } },
@@ -89,7 +89,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
     ),
     (
         "run_tests",
-        "运行项目的单元测试（mvn <测试参数>）。MCP 模式直接使用本工具传入的 testArgs（缺省 test）决定测试配置，不依赖面板手动设置；重复触发且已有测试在跑时复用当前运行（started=false）",
+        "运行项目的单元测试（mvn <测试参数>）。MCP 模式直接使用本工具传入的 testArgs（缺省 test）决定测试配置，不依赖面板手动设置；重复触发且已有测试在跑时复用当前运行（started=false）；面板在 Java 管理页时自动切换到测试日志视图",
         json!({
             "type": "object",
             "properties": {
@@ -121,7 +121,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
     ),
     (
         "build_project",
-        "编译/构建项目（mvn <构建参数>，输出并入项目日志）。不传 buildArgs/args 时使用项目 build_args（缺省全局构建参数 clean package -DskipTests）；同一项目同时只运行一个 Maven 进程（构建或测试互斥）；成功后面板自动切换到该项目的启动日志视图",
+        "编译/构建项目（mvn <构建参数>，输出并入项目日志）。不传 buildArgs/args 时使用项目 build_args（缺省全局构建参数 clean package -DskipTests）；同一项目同时只运行一个 Maven 进程（构建或测试互斥）；面板在 Java 管理页时自动切换到该项目的启动日志视图",
         json!({
             "type": "object",
             "properties": {
@@ -553,6 +553,7 @@ fn dispatch(app: &mut App, name: &str, args: &Value) -> Result<Value, String> {
         "restart_project" => {
             let id = resolve(app, arg_str(args, "project")?)?;
             app.restart_java(&id)?;
+            signal_ui(app, "restart", &id, None);
             Ok(json!({ "project": name_of(app, &id), "restarting": true }))
         }
         "run_tests" => {
@@ -587,7 +588,7 @@ fn dispatch(app: &mut App, name: &str, args: &Value) -> Result<Value, String> {
                 "testArgs": outcome.args,
                 "state": state_of(app, &id),
                 "note": if outcome.already_running {
-                    "该项目已有单元测试进行中，未重复启动；已保持/切换到当前测试的日志视图"
+                    "该项目已有单元测试进行中，未重复启动；面板在 Java 管理页时已切换到当前测试的日志视图"
                 } else {
                     "测试在后台运行：用 read_logs 轮询输出，list_projects 的 state 为 testing 时表示进行中"
                 }
@@ -738,7 +739,7 @@ fn dispatch(app: &mut App, name: &str, args: &Value) -> Result<Value, String> {
                 "started": outcome.started,
                 "buildArgs": outcome.args,
                 "state": state_of(app, &id),
-                "note": "构建在后台运行：用 read_logs 轮询输出，list_projects 的 state 为 building 时表示进行中；面板已切换到启动日志视图"
+                "note": "构建在后台运行：用 read_logs 轮询输出，list_projects 的 state 为 building 时表示进行中；面板在 Java 管理页时已切换到启动日志视图"
             }))
         }
         "delete_project" => {
@@ -1314,7 +1315,8 @@ fn update_project_fields(app: &mut App, id: &str, args: &Value) -> Result<(), St
     Ok(())
 }
 
-/// 通知面板进程切换视图（启动 → 启动日志视图；构建 → 启动日志视图；单元测试 → 测试日志视图）。
+/// 通知面板进程切换视图（启动 / 重启 / 构建 → 启动日志视图；单元测试 → 测试日志视图）。
+/// 面板在其它 Tab（数据库 / 审计）时只刷新数据并提示，不切 Tab、不展开日志。
 fn signal_ui(app: &App, kind: &str, project: &str, run_id: Option<&str>) {
     let signal = crate::bridge::UiSignal {
         seq: crate::bridge::next_seq(),
