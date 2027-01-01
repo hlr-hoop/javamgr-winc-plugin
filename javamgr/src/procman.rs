@@ -1,6 +1,8 @@
 //! Java 与 Maven 子进程的启动与终止：进程组、杀树、宽限与强杀时限。
 
 use std::io;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -98,7 +100,6 @@ pub fn spawn(spec: &LaunchSpec) -> io::Result<Spawned> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         // GUI 进程启动控制台程序（java / mvn）时不弹出黑框窗口。
         command.creation_flags(CREATE_NO_WINDOW);
     }
