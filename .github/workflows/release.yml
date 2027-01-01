@@ -53,6 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust target
+        shell: bash
         run: |
           rustup toolchain install stable --profile minimal --target "${{ matrix.target }}" --no-self-update
           rustup default stable
@@ -60,6 +61,7 @@ jobs:
         with:
           workspaces: "javamgr"
       - name: Build release binary
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
