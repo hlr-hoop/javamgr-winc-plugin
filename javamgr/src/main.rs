@@ -12,6 +12,7 @@ mod jvmdiag;
 mod logbuf;
 mod logpipe;
 mod mcp;
+mod mybatis;
 mod page;
 mod procman;
 mod proto;
@@ -252,6 +253,12 @@ pub struct App {
     db_selected: Option<String>,
     /// SQL 输入框实时内容。
     sql_text: String,
+    /// MyBatis 日志输入框实时内容（粘贴 Preparing / Parameters 日志）。
+    mybatis_log: String,
+    /// 最近一次解析出的完整 SQL（用于预览与「复制 SQL」按钮）。
+    mybatis_sql: Option<String>,
+    /// MyBatis 解析区提示信息（文本，是否错误）。
+    mybatis_msg: Option<(String, bool)>,
     /// 最近一次查询结果（面板重渲染用）。
     db_result: Option<Result<db::QueryOutcome, String>>,
     /// 服务器上的库 / schema 清单（点「刷新库 / schema」实时拉取；None 表示尚未拉取）。
@@ -412,6 +419,9 @@ impl App {
             db_form: None,
             db_selected: None,
             sql_text: String::new(),
+            mybatis_log: String::new(),
+            mybatis_sql: None,
+            mybatis_msg: None,
             db_result: None,
             db_catalog: None,
             db_catalog_loading: false,
@@ -1455,6 +1465,10 @@ impl App {
                     Some("sql-input") => {
                         self.sql_text = value.to_owned();
                     }
+                    Some("mybatis-log-input") => {
+                        // 输入过程不触发整页重绘，避免粘贴长日志时输入框光标跳动。
+                        self.mybatis_log = value.to_owned();
+                    }
                     Some("log-dir") => {
                         self.log_dir_text = value.to_owned();
                     }
@@ -2391,6 +2405,42 @@ impl App {
             "db-form-cancel" => {
                 self.db_test.remove("form");
                 self.db_form = None;
+                self.dirty = true;
+            }
+            "mybatis-parse" => match mybatis::parse_log(&self.mybatis_log) {
+                Ok(parsed) => {
+                    let mut msg = format!(
+                        "✓ 解析出 {} 条完整 SQL，代入 {} 个参数",
+                        parsed.statement_count, parsed.used_count
+                    );
+                    if !parsed.warnings.is_empty() {
+                        msg.push_str(&format!("；注意：{}", parsed.warnings.join("；")));
+                    }
+                    // 同步填入下方 SQL 输入框，用户可直接点「执行 SQL / 脚本」。
+                    self.sql_text = parsed.sql.clone();
+                    self.mybatis_sql = Some(parsed.sql);
+                    self.mybatis_msg = Some((msg, false));
+                    self.dirty = true;
+                }
+                Err(err) => {
+                    self.mybatis_sql = None;
+                    self.mybatis_msg = Some((format!("✗ {err}"), true));
+                    self.dirty = true;
+                }
+            },
+            "mybatis-copy-sql" => {
+                let Some(sql) = self.mybatis_sql.clone().filter(|s| !s.trim().is_empty()) else {
+                    self.notify("还没有可复制的 SQL，请先解析 MyBatis 日志", true);
+                    return;
+                };
+                if copy_to_clipboard(&sql) {
+                    self.notify(&format!("已复制完整 SQL（{} 字符）", sql.chars().count()), false);
+                    self.mybatis_msg = Some(("✓ 已复制完整 SQL 到系统剪贴板".to_owned(), false));
+                } else {
+                    let hint = "复制失败：本机没有可用的剪贴板命令（macOS pbcopy / Windows clip / Linux wl-copy、xclip、xsel），可直接选中下方 SQL 文本复制".to_owned();
+                    self.mybatis_msg = Some((hint.clone(), true));
+                    self.notify(&hint, true);
+                }
                 self.dirty = true;
             }
             "db-run" => {
@@ -5049,6 +5099,88 @@ mod tests {
 
         // 审计文件存在时可请求编辑器打开（不报错）。
         app.handle_click("audit-open");
+    }
+
+    #[test]
+    fn mybatis_log_parse_fills_sql_and_enables_copy_button() {
+        let mut app = test_app();
+        app.dbs.push(db::Database {
+            id: "db-mybatis".into(),
+            name: "业务库".into(),
+            kind: "mysql".into(),
+            host: "127.0.0.1".into(),
+            port: 3306,
+            user: "u".into(),
+            password: String::new(),
+            database: "test".into(),
+            tunnel: None,
+            proxy: None,
+        });
+        app.active_tab = page::TAB_DB;
+        app.handle_click("db-select:db-mybatis");
+
+        // 未解析时复制按钮禁用，存在多行日志输入框。
+        let tree = json!({ "type": "box", "children": page::panel_nodes(&app, PAGE) });
+        assert_eq!(
+            node_by_id(&tree, "mybatis-log-input").expect("有日志输入框")["multiline"],
+            true
+        );
+        assert_eq!(
+            node_by_id(&tree, "mybatis-copy-sql").expect("有复制按钮")["disabled"],
+            true
+        );
+
+        let log = "==>  Preparing: SELECT id,name,age,email FROM user WHERE id=?\n==> Parameters: 1(Integer)";
+        app.handle_message(json!({
+            "method": "winc/input",
+            "params": { "page": "panel", "id": "mybatis-log-input", "value": log }
+        }));
+        assert_eq!(app.mybatis_log, log);
+        app.handle_click("mybatis-parse");
+        assert_eq!(
+            app.mybatis_sql.as_deref(),
+            Some("SELECT id,name,age,email FROM user WHERE id=1")
+        );
+        assert_eq!(app.sql_text, "SELECT id,name,age,email FROM user WHERE id=1");
+        assert_eq!(app.mybatis_msg.as_ref().map(|m| &m.1), Some(&false));
+
+        let tree = json!({ "type": "box", "children": page::panel_nodes(&app, PAGE) });
+        assert_eq!(
+            node_by_id(&tree, "mybatis-copy-sql").unwrap()["disabled"],
+            false,
+            "解析成功后按钮不再 disabled"
+        );
+        assert!(serde_json::to_string(&tree).unwrap().contains("WHERE id=1"));
+
+        // 解析失败时清空预览并显示错误原因，复制按钮回到禁用态。
+        app.handle_message(json!({
+            "method": "winc/input",
+            "params": { "page": "panel", "id": "mybatis-log-input", "value": "没有 Preparing 的普通日志" }
+        }));
+        app.handle_click("mybatis-parse");
+        assert!(app.mybatis_sql.is_none());
+        assert_eq!(app.mybatis_msg.as_ref().map(|m| &m.1), Some(&true));
+        let tree = json!({ "type": "box", "children": page::panel_nodes(&app, PAGE) });
+        assert_eq!(
+            node_by_id(&tree, "mybatis-copy-sql").unwrap()["disabled"],
+            true
+        );
+        // Redis / ES 卡片不展示 SQL 解析区。
+        app.dbs.push(db::Database {
+            id: "db-redis".into(),
+            name: "缓存".into(),
+            kind: "redis".into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            user: String::new(),
+            password: String::new(),
+            database: "0".into(),
+            tunnel: None,
+            proxy: None,
+        });
+        app.handle_click("db-select:db-redis");
+        let tree = json!({ "type": "box", "children": page::panel_nodes(&app, PAGE) });
+        assert!(node_by_id(&tree, "mybatis-log-input").is_none());
     }
 
     /// 复制名称按钮：点击后项目名进入系统剪贴板（macOS 经 pbcopy/pbpaste 真实回读；

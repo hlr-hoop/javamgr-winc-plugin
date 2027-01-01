@@ -1185,6 +1185,7 @@ fn db_query_section(app: &App, db: &Database) -> Vec<Value> {
     ];
     if !db.is_redis() && !db.is_es() {
         nodes.extend(db_catalog_pickers(app, db));
+        nodes.extend(mybatis_parse_nodes(app));
     }
     nodes.extend([
         json!({
@@ -1262,6 +1263,51 @@ fn db_catalog_pickers(app: &App, db: &Database) -> Vec<Value> {
         nodes.push(muted(
             "库 / schema 下拉默认使用配置里的库；「刷新库 / schema」实时拉取服务器最新列表。",
         ));
+    }
+    nodes
+}
+
+/// MyBatis 日志还原区：粘贴 Preparing / Parameters 日志 → 解析出完整 SQL 预览 → 一键复制。
+/// 解析成功后同时把 SQL 填入下方查询输入框，可直接执行。
+fn mybatis_parse_nodes(app: &App) -> Vec<Value> {
+    let has_sql = app.mybatis_sql.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let mut nodes = vec![
+        json!({ "type": "separator" }),
+        json!({
+            "type": "text",
+            "text": "MyBatis 日志还原 SQL",
+            "bold": true
+        }),
+        json!({
+            "type": "input",
+            "id": "mybatis-log-input",
+            "value": &app.mybatis_log,
+            "multiline": true,
+            "placeholder": "粘贴 MyBatis 日志，如：==>  Preparing: SELECT * FROM user WHERE id=?    ==> Parameters: 1(Integer)"
+        }),
+        row(vec![
+            button("mybatis-parse", "解析生成完整 SQL", false),
+            toggle_button("mybatis-copy-sql", "复制 SQL", false, !has_sql),
+        ]),
+        muted("解析后完整 SQL 会自动填入下方 SQL 输入框（可直接执行），也可点「复制 SQL」复制到剪贴板。"),
+    ];
+    if let Some((msg, is_err)) = &app.mybatis_msg {
+        nodes.push(json!({
+            "type": "text",
+            "text": msg,
+            "fg": if *is_err { "ansi:red" } else { "ansi:green" }
+        }));
+    }
+    if let Some(sql) = &app.mybatis_sql {
+        // text 节点上限 10 万字符，预览截断到 3 万字符；复制按钮始终复制完整 SQL。
+        let total = sql.chars().count();
+        let preview: String = if total > 30_000 {
+            let head: String = sql.chars().take(30_000).collect();
+            format!("{head}\n…（预览过长已省略，点「复制 SQL」可复制完整 {total} 字符 SQL）")
+        } else {
+            sql.clone()
+        };
+        nodes.push(json!({ "type": "text", "text": preview, "mono": true }));
     }
     nodes
 }
