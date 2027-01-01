@@ -19,6 +19,8 @@ pub struct ParsedSql {
 struct RawBlock {
     sql: String,
     params_raw: Option<String>,
+    /// 参数值跨行时额外拼接的续行数（防止日志残缺时无限吞并后面的普通日志）。
+    extra_param_lines: usize,
 }
 
 /// 解析日志文本（支持整段日志里混有普通日志行、时间戳前缀，以及多组 SQL 日志）。
@@ -35,13 +37,26 @@ pub fn parse_log(input: &str) -> Result<ParsedSql, String> {
                 blocks.push(block);
             }
             let sql = line[idx + "Preparing:".len()..].trim().to_owned();
-            current = Some(RawBlock { sql, params_raw: None });
+            current = Some(RawBlock { sql, params_raw: None, extra_param_lines: 0 });
             continue;
         }
         let Some(block) = current.as_mut() else {
             continue;
         };
-        if block.params_raw.is_some() {
+        if let Some(raw) = block.params_raw.as_mut() {
+            // 参数值（通常是 String）本身含换行时，Parameters 行会在第一行断开。
+            // 只要已收集的参数段还没闭合到完整的 `(类型)` 后缀，就继续用换行拼接后续行；
+            // 遇到新的 ==> / <== 日志事件或常见时间戳日志头则停止，避免吞掉无关日志。
+            if !params_complete(raw)
+                && block.extra_param_lines < 64
+                && !line.contains("==>")
+                && !line.contains("<==")
+                && !looks_like_log_header(line)
+            {
+                raw.push('\n');
+                raw.push_str(line.trim_end_matches('\r'));
+                block.extra_param_lines += 1;
+            }
             continue;
         }
         if let Some(idx) = parameters_pos(line) {
@@ -141,6 +156,21 @@ fn parameters_pos(line: &str) -> Option<usize> {
     trimmed.starts_with("Parameters:").then(|| line.len() - trimmed.len())
 }
 
+fn looks_like_log_header(line: &str) -> bool {
+    let t = line.trim_start();
+    let bytes = t.as_bytes();
+    if bytes.len() >= 19
+        && bytes[0].is_ascii_digit()
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && (bytes[10] == b' ' || bytes[10] == b'T')
+        && bytes[13] == b':'
+    {
+        return true;
+    }
+    t.starts_with("[20") && t.len() > 24 && t.as_bytes().get(13) == Some(&b':')
+}
+
 /// Preparing 与 Parameters 之间夹着的非标记行，仅当不像新的日志行时视为 SQL 折行续行。
 fn is_sql_continuation(line: &str) -> bool {
     let t = line.trim();
@@ -158,15 +188,32 @@ fn is_sql_continuation(line: &str) -> bool {
 
 /// 把 `1(Integer), 张三(String), a,b(String)` 解析为 `(值, 类型名)` 列表。
 fn parse_parameters(raw: &str) -> Vec<(String, String)> {
+    let (out, _) = scan_parameters(raw);
+    out
+}
+
+/// 判断已收集的参数文本是否已闭合到完整的参数列表（最后一个参数以 `(类型)` 结束且无残余内容）。
+fn params_complete(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("(no parameters)") || s.eq_ignore_ascii_case("none") {
-        return Vec::new();
+        return true;
+    }
+    let (_, last_after) = scan_parameters(s);
+    last_after > 0 && s[last_after..].trim().is_empty()
+}
+
+/// 扫描 `(值, 类型名)` 列表，返回解析出的参数和最后一个类型右括号之后的位置（未匹配到参数时为 0）。
+fn scan_parameters(raw: &str) -> (Vec<(String, String)>, usize) {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("(no parameters)") || s.eq_ignore_ascii_case("none") {
+        return (Vec::new(), s.len());
     }
     let bytes = s.as_bytes();
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut last_after = 0usize;
     while pos < bytes.len() {
-        while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b',') {
+        while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
             pos += 1;
         }
         if pos >= bytes.len() {
@@ -180,7 +227,7 @@ fn parse_parameters(raw: &str) -> Vec<(String, String)> {
                 i += 1;
                 continue;
             }
-            // 找与这个 `(` 配对的 `)`（允许值里出现括号）。
+            // 找与这个 `(` 配对的 `)`（允许值里出现括号，包括跨行值里的括号）。
             let mut depth = 1usize;
             let mut j = i + 1;
             while j < bytes.len() && depth > 0 {
@@ -196,7 +243,6 @@ fn parse_parameters(raw: &str) -> Vec<(String, String)> {
             }
             let close = j - 1;
             let ty = s[i + 1..close].trim();
-            // `)` 后面紧跟空格再跟 `,` 或串尾，且括号内像 Java 类型名，才算参数类型后缀。
             let mut after = close + 1;
             while after < bytes.len() && bytes[after] == b' ' {
                 after += 1;
@@ -210,11 +256,16 @@ fn parse_parameters(raw: &str) -> Vec<(String, String)> {
         let Some((after, ty)) = found else {
             break;
         };
-        // 值从参数起点到类型左括号 `(`（下标 i），完整保留其中可能含有的逗号或括号。
-        out.push((s[start..i].trim().to_owned(), ty));
+        // 起点已跳过空白和分隔逗号，终点精确落在类型左括号 `(`：值内部与末尾的空白/换行原样保留。
+        out_push(&mut out, &s[start..i], &ty);
         pos = after;
+        last_after = after;
     }
-    out
+    (out, last_after)
+}
+
+fn out_push(out: &mut Vec<(String, String)>, value: &str, ty: &str) {
+    out.push((value.to_owned(), ty.to_owned()));
 }
 
 fn is_type_name(s: &str) -> bool {
@@ -609,6 +660,41 @@ mod tests {
         let r = parse_log(input).unwrap();
         assert_eq!(r.sql, "UPDATE t SET ts='2026-01-02 03:04:05', arr='[I@abc123', nm='hello' WHERE id=5");
         assert!(r.warnings.is_empty());
+    }
+
+    #[test]
+    fn multiline_param_value_keeps_newline_and_stops_after_close() {
+        // 第 1 个参数值里含换行和逗号、单引号；后面还有一行带括号的普通日志，绝不能被吞进来。
+        let input = "==> Preparing: SELECT * FROM user WHERE note = ? AND age = ?\n\
+                     ==> Parameters: 第一行\n\
+                     第二行, 'OK'(String), 18(Integer)\n\
+                     2026-01-01 12:00:00 INFO finished (cost 5ms)";
+        let r = parse_log(input).unwrap();
+        assert_eq!(r.param_count, 2);
+        assert_eq!(
+            r.sql,
+            "SELECT * FROM user WHERE note = '第一行\n第二行, ''OK''' AND age = 18"
+        );
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn second_param_multiline_and_trailing_newline_preserved() {
+        // 第 2 个参数值末尾自带一个换行，随后才是 (String) 类型后缀。
+        let input = "==> Preparing: UPDATE t SET a=?, b=?\n==> Parameters: 1(Integer), line1\nline2\n(String)";
+        let r = parse_log(input).unwrap();
+        assert_eq!(r.sql, "UPDATE t SET a=1, b='line1\nline2\n'");
+        assert_eq!(r.param_count, 2);
+    }
+
+    #[test]
+    fn multiline_params_stopped_by_mybatis_marker_line() {
+        // 参数日志本身不完整时遇到 <== Total 标记行，停止拼接参数，不把标记行并进参数值。
+        let input = "==> Preparing: SELECT ? FROM t\n==> Parameters: broken\n<== Total: 1";
+        let r = parse_log(input).unwrap();
+        assert_eq!(r.sql, "SELECT ? FROM t", "参数未闭合到 (类型) 时不瞎猜，保留 ?");
+        assert!(!r.sql.contains("Total"), "标记行不并入参数值");
+        assert_eq!(r.warnings.len(), 1);
     }
 
     #[test]

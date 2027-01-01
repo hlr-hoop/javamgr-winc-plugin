@@ -106,7 +106,7 @@
     服务器上已被删除，MySQL/Doris 的刷新会降级为不带默认库连接 `SHOW DATABASES`，仍能刷出新库。
     **MyBatis 日志还原 SQL**：SQL 引擎查询区内置「MyBatis 日志还原 SQL」区块——直接粘贴
     `==>  Preparing: SELECT ... WHERE id=?` 与 `==> Parameters: 1(Integer)`（可带时间戳/logger 前缀、
-    多行 SQL 折行、一次多组 SQL），点「解析生成完整 SQL」后把 `?` 替换成带引号/转义的完整可执行 SQL
+    多行 SQL 折行、**参数值自身含换行**（跨行拼接保留换行，参数闭合后自动停止不吃后续日志）、一次多组 SQL），点「解析生成完整 SQL」后把 `?` 替换成带引号/转义的完整可执行 SQL
     （支持数值（含 BigDecimal/BigInteger）、布尔、日期时间（Date/LocalDateTime/Timestamp 等）、null（含 `null(Object)`/`null(VARCHAR)`）、字符串/UUID/枚举/Character 与 JDBC 类型后缀（VARCHAR/BIGINT 等）、字符串内逗号/括号/单引号转义，自动跳过字符串/双引号/反引号/注释里的
     `?`；参数数量不匹配在解析提示中给出告警并保留多余 `?`），结果自动填入下方 SQL 输入框可直接执行，也可点
     **「复制 SQL」** 一键复制到系统剪贴板（macOS `pbcopy` / Windows `clip` / Linux `wl-copy`、`xclip`、`xsel`）。
