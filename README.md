@@ -15,7 +15,7 @@
 | JDK 扫描与绑定 | 「JDK」按钮：扫描 JAVA_HOME / 系统目录，快速面板选择绑定 |
 | Maven 管理 + 构建 | 「构建」按钮：`mvn <构建参数>`，输出并入项目日志，完成 / 失败通知 |
 | 扫描导入 jar | 「注册 jar」：系统文件对话框多选 jar，去重注册；MCP 侧另有 `scan_jars`（递归目录） |
-| **内嵌 MCP（33 工具，Agent 全管控）** | **同一二进制的 `--mcp` 模式**：stdio 版 MCP 服务器，33 个工具（见下）；每次调用写审计日志 `mcp-audit.jsonl` |
+| **内嵌 MCP（34 工具，Agent 全管控）** | **同一二进制的 `--mcp` 模式**：stdio 版 MCP 服务器，34 个工具（见下）；每次调用写审计日志 `mcp-audit.jsonl` |
 | 退出策略 keep + runs.json 重识别 | 同语义：退出不杀 java；`runs/<id>.json` 记 PID，重启后**跨进程重识别接管** |
 
 ## 界面与交互（三 Tab + 编辑区放大）
@@ -185,21 +185,21 @@ printf '%s\n' \
   | "$HOME/Library/Application Support/winc/plugins/javamgr/bin/macos/javamgr" --mcp
 ```
 
-输出里应出现 `"name":"javamgr"` 与 `"tools":[...]`（33 个）；stdin 关闭后进程立即干净退出。
+输出里应出现 `"name":"javamgr"` 与 `"tools":[...]`（34 个）；stdin 关闭后进程立即干净退出。
 端到端回归可跑：
 - `python3 -I scripts/mcp_smoke.py plugin/bin/macos/javamgr`（协议层 + 面板同步冒烟）
 - `python3 -I scripts/mcp_stability.py <二进制> <套件...>`（协议层 + 19 个原有工具的 259 场景稳定性套件）
-- `python3 scripts/mcp_tools_e2e.py [二进制]`（**33 个工具逐项真实调用**，118 项断言：真实 Java 进程 +
+- `python3 scripts/mcp_tools_e2e.py [二进制]`（**34 个工具逐项真实调用**，125 项断言：真实 Java 进程 +
   本地假 Redis / 假 Elasticsearch / 假 mvn，含 wait_project 日志/端口/退出、JVM 诊断、5 引擎数据库、
   Redis/ES 客户端与审计脱敏；全部写临时数据目录，不碰真实数据）
 
-33 个工具分五组：
+34 个工具分五组：
 
 - **项目与进程（12）**：`list_projects`（含端口 / 测试状态 / 最近测试时间）/ `create_project` /
   `update_project` / `delete_project` / `start_project` / `stop_project` / `restart_project` /
   `start_all_projects` / `stop_all_projects` / `build_project` / `run_tests` / `scan_jars`
 - **日志与观测（5）**：`read_logs` / `wait_project` / `health_check` / `get_test_report` / `get_audit_log`
-- **JVM 诊断（5）**：`jvm_info` / `thread_dump` / `heap_histo` / `diagnose` / `list_java_processes`
+- **JVM 诊断（6）**：`jvm_info` / `thread_dump` / `heap_histo` / `diagnose` / `jfr` / `list_java_processes`
 - **数据库与中间件（10）**：`db_list` / `db_test` / `db_query` / `db_add` / `db_remove` /
   `db_version` / `redis_command` / `redis_eval` / `es_search` / `es_request`
 - **环境（1）**：`list_jdks`
@@ -336,10 +336,20 @@ Spring Boot 的日志文件。`javamgr/src/logpipe.rs` 按 openidea `crates/ide-
 
 - `jvm_info`：`jstat -gcutil`（不触发 GC、不 STW）+ `jcmd VM.flags` / `VM.version`，返回 Java 版本、
   VM 参数、最大堆（解析 `-XX:MaxHeapSize=`）与各代使用率/GC 次数与累计耗时。JRE 缺 `jcmd` 时退回
-  `jstat` 结果并给出 `gcNote`。
+  `jstat` 结果并给出 `gcNote`。可选 `samples`（1-30）与 `intervalMs`（100-2000）连续采样：返回
+  `gcSamples`（每个采样点）与 `gcDelta`（老年代使用率增长百分点、YGC/FGC 次数与耗时增量，
+  持续增长且 FGC 不涨时有内存泄漏倾向）；`samples × intervalMs` 不超过 30 秒。
 - `thread_dump`：`jcmd <pid> Thread.print -l`（8 秒超时、4 MiB 上限）。返回线程总数、按状态统计、
   死锁检测与死锁链；默认只列 BLOCKED 线程与名称命中 `filter` 的线程（`all=true` 给全部），
-  `maxThreads` 默认 40（最大 200）、`maxFrames` 默认 30（最大 100）。
+  `maxThreads` 默认 40（最大 200）、`maxFrames` 默认 30（最大 100）。可选 `samples`（1-10）与
+  `intervalMs`（200-5000）多次采样：返回 `recurring`——跨采样停在同一栈位置（已去行号）的线程，
+  RUNNABLE → 疑似忙等/自旋/死循环，BLOCKED → 锁竞争，RUNNABLE 优先、最多 20 条。
+- `jfr`：Java Flight Recorder 录制（目标 JVM 内建功能，零注入、不改启动参数，录制文件固定写到
+  数据目录 `jfr/` 下）：`action=start`（`settings=default` 低开销 / `profile` 事件更全，可选
+  `durationMs` 1000-3600000 到时自动停止并写文件，缺省持续到 stop）；`action=dump` 录制中导出
+  快照（录制继续）；`action=stop` 停止并导出（输出含文件路径与大小）；`action=status` 查看录制
+  状态；`action=summary` 用 JDK 的 `jfr` 命令（JDK 11+）输出事件类型计数等摘要，`path` 可指定
+  `jfr/` 目录下的文件名，缺省取该项目最新录制。目标 JDK 不支持 JFR 时明确报错。
 - `heap_histo`：`jcmd <pid> GC.class_histogram`（20 秒超时），按字节降序的类直方图 Top N（`top`
   默认 20、最大 200）。**会先触发一次 Full GC（STW）**，必须传 `confirm=true` 才会执行。
 - `diagnose`：一键取现场——`jvm_info` + 线程摘要（含死锁/阻塞）+ 最近 30 条 ERROR 日志 + 监听端口。

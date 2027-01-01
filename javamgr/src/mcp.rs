@@ -207,8 +207,16 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
     ),
     (
         "jvm_info",
-        "查看运行中 JVM 的概况：Java 版本、VM 参数与生效的最大堆（jcmd VM.flags / VM.version）、堆各代使用率与 GC 次数/累计耗时（jstat -gcutil，不触发 GC、不 STW）",
-        json!({ "type": "object", "properties": { "project": { "type": "string" } }, "required": ["project"] }),
+        "查看运行中 JVM 的概况：Java 版本、VM 参数与生效的最大堆（jcmd VM.flags / VM.version）、堆各代使用率与 GC 次数/累计耗时（jstat -gcutil，不触发 GC、不 STW）；samples>1 时按 intervalMs 连续采样，返回 gcSamples 与 gcDelta（老年代增长百分点、GC 次数/耗时增量）",
+        json!({
+            "type": "object",
+            "properties": {
+                "project": { "type": "string" },
+                "samples": { "type": "integer", "description": "jstat 采样次数，默认 1，最大 30；>1 时额外返回 gcSamples/gcDelta" },
+                "intervalMs": { "type": "integer", "description": "采样间隔毫秒，默认 1000，100-2000；samples×intervalMs 不超过 30000" }
+            },
+            "required": ["project"]
+        }),
     ),
     (
         "thread_dump",
@@ -220,7 +228,9 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
                 "all": { "type": "boolean", "description": "true 时列出全部线程（默认只列 BLOCKED / 名称命中 filter 的）" },
                 "filter": { "type": "string", "description": "线程名子串过滤（忽略大小写）" },
                 "maxThreads": { "type": "integer", "description": "最多列出的线程数，默认 40，最大 200" },
-                "maxFrames": { "type": "integer", "description": "每个线程最多栈帧数，默认 30，最大 100" }
+                "maxFrames": { "type": "integer", "description": "每个线程最多栈帧数，默认 30，最大 100" },
+                "samples": { "type": "integer", "description": "采样次数，默认 1，最大 10；>1 时按 intervalMs 连续采样并返回 recurring（跨采样同栈线程：RUNNABLE → 忙等/自旋/死循环，BLOCKED → 锁竞争）" },
+                "intervalMs": { "type": "integer", "description": "采样间隔毫秒，默认 3000，200-5000" }
             },
             "required": ["project"]
         }),
@@ -247,6 +257,21 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
         "list_java_processes",
         "列出本机全部 Java 进程（jcmd -l）：PID、主类/jar、是否由 javamgr 管理及其项目名、监听端口；用于定位端口占用和残留进程",
         json!({ "type": "object", "properties": {} }),
+    ),
+    (
+        "jfr",
+        "Java Flight Recorder 录制（目标 JVM 内建功能，零注入、不改启动参数）：action=start 开始录制（settings=default 低开销 | profile 事件更全，可选 durationMs 到时自动停止并写文件）；action=dump 录制中导出快照（录制继续）；action=stop 停止并导出；action=status 查看录制状态；action=summary 用 JDK 的 jfr 工具输出事件摘要（JDK 11+）。录制文件固定写到数据目录 jfr/ 下",
+        json!({
+            "type": "object",
+            "properties": {
+                "project": { "type": "string" },
+                "action": { "type": "string", "enum": ["start", "dump", "stop", "status", "summary"] },
+                "settings": { "type": "string", "enum": ["default", "profile"], "description": "start 时有效，默认 default（低开销）" },
+                "durationMs": { "type": "integer", "description": "start 时可选：录制时长毫秒（1000-3600000），到时自动停止；缺省持续到 stop" },
+                "path": { "type": "string", "description": "summary 时可选：jfr 目录下的文件名，缺省取该项目最新的 .jfr" }
+            },
+            "required": ["project", "action"]
+        }),
     ),
     (
         "db_version",
@@ -1082,7 +1107,12 @@ fn dispatch(app: &mut App, name: &str, args: &Value) -> Result<Value, String> {
         }
         "jvm_info" => {
             let id = resolve(app, arg_str(args, "project")?)?;
-            crate::jvmdiag::jvm_info(app, &id)
+            let samples = optional_uint(args, "samples", 1, 1, 30)?;
+            let interval = optional_uint(args, "intervalMs", 1000, 100, 2000)?;
+            if samples > 1 && samples * interval > 30_000 {
+                return Err("samples × intervalMs 不能超过 30000（总采样时长上限 30 秒）".into());
+            }
+            crate::jvmdiag::jvm_info(app, &id, samples, interval)
         }
         "thread_dump" => {
             let id = resolve(app, arg_str(args, "project")?)?;
@@ -1090,7 +1120,20 @@ fn dispatch(app: &mut App, name: &str, args: &Value) -> Result<Value, String> {
             let filter = optional_typed_str(args, "filter")?.unwrap_or_default();
             let max_threads = optional_uint(args, "maxThreads", 40, 1, 200)?;
             let max_frames = optional_uint(args, "maxFrames", 30, 1, 100)?;
-            crate::jvmdiag::thread_dump(app, &id, all, &filter, max_threads, max_frames)
+            let samples = optional_uint(args, "samples", 1, 1, 10)?;
+            let interval = optional_uint(args, "intervalMs", 3000, 200, 5000)?;
+            crate::jvmdiag::thread_dump(app, &id, all, &filter, max_threads, max_frames, samples, interval)
+        }
+        "jfr" => {
+            let id = resolve(app, arg_str(args, "project")?)?;
+            let action = arg_str(args, "action")?;
+            let settings = optional_typed_str(args, "settings")?.unwrap_or_else(|| "default".to_owned());
+            let duration_ms = match args.get("durationMs") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_u64().ok_or("参数 durationMs 必须是非负整数")?),
+            };
+            let path = optional_typed_str(args, "path")?;
+            crate::jvmdiag::jfr(app, &id, &action, &settings, duration_ms, path.as_deref())
         }
         "heap_histo" => {
             let id = resolve(app, arg_str(args, "project")?)?;

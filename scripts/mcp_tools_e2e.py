@@ -33,15 +33,15 @@ EXPECTED_TOOLS = sorted([
     "start_all_projects", "stop_all_projects", "build_project", "run_tests", "scan_jars",
     # 日志与观测 5
     "read_logs", "wait_project", "health_check", "get_test_report", "get_audit_log",
-    # JVM 诊断 5
-    "jvm_info", "thread_dump", "heap_histo", "diagnose", "list_java_processes",
+    # JVM 诊断 6
+    "jvm_info", "thread_dump", "heap_histo", "diagnose", "jfr", "list_java_processes",
     # 数据库与中间件 10
     "db_list", "db_test", "db_query", "db_add", "db_remove", "db_version",
     "redis_command", "redis_eval", "es_search", "es_request",
     # 环境 1
     "list_jdks",
 ])
-assert len(EXPECTED_TOOLS) == 33
+assert len(EXPECTED_TOOLS) == 34
 
 results = []
 
@@ -404,7 +404,7 @@ mcp.p.stdin.flush()
 tl = mcp.rpc("tools/list", {})
 tools = (tl.get("result") or {}).get("tools") or []
 names = sorted(t["name"] for t in tools)
-check("tools/list 共 33 个工具", len(tools) == 33 and names == EXPECTED_TOOLS,
+check("tools/list 共 34 个工具", len(tools) == 34 and names == EXPECTED_TOOLS,
       f"count={len(tools)} diff={set(names) ^ set(EXPECTED_TOOLS)}")
 schema_ok = True
 schema_detail = ""
@@ -541,6 +541,39 @@ check("diagnose 汇总 info/threads/recentErrors/ports",
       ok and r.get("pid") == pid1 and isinstance(r.get("info"), dict)
       and isinstance(r.get("threads"), dict) and "recentErrors" in r
       and PORT1 in (r.get("ports") or []) and r.get("errorLineCount", 0) >= 1, r)
+
+ok, r, _ = mcp.call("jvm_info", {"project": p1, "samples": 3, "intervalMs": 200})
+check("jvm_info samples=3 返回 gcSamples/gcDelta",
+      ok and isinstance(r.get("gcSamples"), list) and len(r["gcSamples"]) == 3
+      and isinstance(r.get("gcDelta"), dict) and "oldGrowthPercent" in r["gcDelta"]
+      and r["gcDelta"]["sampleCount"] == 3 and r.get("samples") == 3, r)
+
+ok, r, _ = mcp.call("thread_dump", {"project": p1, "samples": 2, "intervalMs": 300})
+check("thread_dump samples=2 返回 recurring 热点统计",
+      ok and r.get("samples") == 2 and isinstance(r.get("recurring"), dict)
+      and isinstance(r["recurring"].get("threads"), list) and r.get("total", 0) > 0, r)
+
+ok, r, _ = mcp.call("jfr", {"project": p1, "action": "start", "settings": "default", "durationMs": 2000})
+jfr_file = r.get("file") if ok else None
+check("jfr start 返回录制文件路径", ok and r.get("started") is True
+      and isinstance(jfr_file, str) and jfr_file.endswith(".jfr") and os.path.sep in jfr_file, r)
+deadline = time.time() + 15
+while time.time() < deadline and not (jfr_file and os.path.exists(jfr_file) and os.path.getsize(jfr_file) > 0):
+    time.sleep(0.3)
+check("jfr 录制文件在 duration 到期后落盘且非空",
+      bool(jfr_file) and os.path.exists(jfr_file) and os.path.getsize(jfr_file) > 0,
+      f"file={jfr_file}")
+
+ok, r, _ = mcp.call("jfr", {"project": p1, "action": "summary"})
+check("jfr summary 输出事件摘要（jfr 工具，JDK 11+）",
+      ok and isinstance(r.get("summary"), str) and len(r["summary"]) > 0
+      and r.get("file") == jfr_file, r)
+
+ok, r, _ = mcp.call("jfr", {"project": p1, "action": "stop"})
+check("jfr stop 在无进行中录制时报错", not ok, r)
+
+ok, r, _ = mcp.call("jfr", {"project": p1, "action": "status"})
+check("jfr status 返回 jcmd 输出", ok and isinstance(r.get("output"), str), r)
 
 ok, r, _ = mcp.call("list_java_processes")
 procs = r.get("processes") or [] if ok else []

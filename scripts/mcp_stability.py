@@ -2235,7 +2235,7 @@ def suite_protocol():
         "build_project", "delete_project", "read_logs", "db_list", "db_query", "db_test",
         "db_add", "db_remove", "scan_jars",
         "wait_project", "health_check", "get_test_report", "get_audit_log",
-        "jvm_info", "thread_dump", "heap_histo", "diagnose", "list_java_processes",
+        "jvm_info", "thread_dump", "heap_histo", "diagnose", "jfr", "list_java_processes",
         "db_version", "redis_command", "redis_eval", "es_search", "es_request",
     ])
     schemas_ok = all(
@@ -2246,7 +2246,7 @@ def suite_protocol():
         for t in tools
     )
     h.record("tools/list 工具清单与 schema", "tools/list",
-             "33 个工具与预期名称完全一致，每个含 description/inputSchema(type=object)/required 均在 properties 内",
+             "34 个工具与预期名称完全一致，每个含 description/inputSchema(type=object)/required 均在 properties 内",
              f"count={len(tools)} names={names} schemas_ok={schemas_ok}",
              names == expected and schemas_ok)
 

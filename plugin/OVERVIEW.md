@@ -58,7 +58,7 @@ output, a 5-second grace period does. Starting an already-running project is a n
 - Database engines: `mysql` / `postgres` / `doris` / `redis` / `es` (Elasticsearch), default ports
   3306 / 5432 / 9030 / 6379 / 9200. Redis and ES allow an empty username; both support SSH tunnels
   and SOCKS5 / HTTP proxies like the SQL engines.
-- MCP (`--mcp`, 33 tools):
+- MCP (`--mcp`, 34 tools):
   - project & process (12): `list_projects`, `create_project`, `update_project`, `delete_project`,
     `start_project`, `stop_project`, `restart_project`, `start_all_projects`, `stop_all_projects`,
     `build_project`, `run_tests`, `scan_jars`
@@ -66,7 +66,8 @@ output, a 5-second grace period does. Starting an already-running project is a n
     cursor returning `nextSeq` / `totalLines`), `wait_project` (log pattern / port / exit, up to
     120 s), `health_check` (process + port + optional HTTP probe), `get_test_report` (`tests/<id>.json`
     + Surefire XML failed cases), `get_audit_log` (`mcp-audit.jsonl`, redacted args)
-  - JVM diagnostics (5): `jvm_info` (jstat -gcutil + `jcmd VM.flags`), `thread_dump`
+  - JVM diagnostics (6): `jvm_info` (jstat -gcutil + `jcmd VM.flags`; optional sampled
+    `gcSamples`/`gcDelta`), `thread_dump` (optional multi-sample `recurring` hot threads), `jfr`
     (`Thread.print -l`, deadlock detection, BLOCKED/filter), `heap_histo` (`GC.class_histogram`,
     requires `confirm=true` — triggers a Full GC), `diagnose` (one-shot snapshot), `list_java_processes`
     (`jcmd -l`)
@@ -126,7 +127,7 @@ installed plugin: `~/Library/Application Support/winc/plugins/javamgr/bin/macos/
   environment (`JAVA_HOME`, `PATH`), or from a project's `jdk` field passed to `create_project`.
   Pass `env` in the client config if the desktop client does not inherit your shell `PATH`.
 - Self-check: pipe `initialize`, `notifications/initialized` and `tools/list` JSON-RPC lines into
-  `<binary> --mcp`; expect `serverInfo.name = "javamgr"` and 33 tools, then the process exits when
+  `<binary> --mcp`; expect `serverInfo.name = "javamgr"` and 34 tools, then the process exits when
   stdin closes.
 
 ## Requirements

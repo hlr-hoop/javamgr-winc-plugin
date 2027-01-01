@@ -285,11 +285,28 @@ pub struct GcUtil {
 
 /// 解析 `jstat -gcutil <pid>` 输出（表头 + 一行数据），列名按表头对齐（JDK 8 有 `P` 无 `CGC`）。
 pub fn parse_gcutil(text: &str) -> Option<GcUtil> {
+    parse_gcutil_lines(text).into_iter().next()
+}
+
+/// 解析 `jstat -gcutil` 的全部数据行（多次采样时每个采样点一行）。
+pub fn parse_gcutil_lines(text: &str) -> Vec<GcUtil> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let header_line = lines.find(|line| line.split_whitespace().any(|token| token == "YGC"))?;
+    let Some(header_line) = lines.find(|line| line.split_whitespace().any(|token| token == "YGC"))
+    else {
+        return Vec::new();
+    };
     let headers: Vec<&str> = header_line.split_whitespace().collect();
-    let data_line = lines.find(|line| !line.starts_with('-'))?;
-    let values: Vec<&str> = data_line.split_whitespace().collect();
+    lines
+        .filter(|line| !line.starts_with('-'))
+        .filter_map(|data_line| {
+            let values: Vec<&str> = data_line.split_whitespace().collect();
+            parse_gcutil_row(&headers, &values)
+        })
+        .collect()
+}
+
+/// 按表头把一行 `jstat -gcutil` 数据解析成 `GcUtil`。
+fn parse_gcutil_row(headers: &[&str], values: &[&str]) -> Option<GcUtil> {
     let mut gc = GcUtil::default();
     for (name, value) in headers.iter().zip(values.iter()) {
         let parsed = if *value == "-" {
@@ -315,6 +332,26 @@ pub fn parse_gcutil(text: &str) -> Option<GcUtil> {
         }
     }
     Some(gc)
+}
+
+/// 多次采样之间的增量统计：老年代使用率增长（百分点）、GC 次数与累计耗时增量。
+fn compute_gc_delta(rows: &[GcUtil], interval_ms: usize) -> serde_json::Value {
+    let diff = |a: Option<f64>, b: Option<f64>| -> Option<f64> {
+        a.zip(b).map(|(first, last)| (last - first) * 100.0).map(|v| v.round() / 100.0)
+    };
+    let first = &rows[0];
+    let last = &rows[rows.len() - 1];
+    serde_json::json!({
+        "oldGrowthPercent": diff(first.old, last.old),
+        "ygcIncrease": diff(first.ygc, last.ygc),
+        "ygctIncreaseSeconds": diff(first.ygct, last.ygct),
+        "fgcIncrease": diff(first.fgc, last.fgc),
+        "fgctIncreaseSeconds": diff(first.fgct, last.fgct),
+        "gctIncreaseSeconds": diff(first.gct, last.gct),
+        "sampleCount": rows.len(),
+        "elapsedMs": (rows.len() as u64 - 1) * interval_ms as u64,
+        "note": "oldGrowthPercent 为老年代使用率增长百分点；持续增长且 fgcIncrease=0 时有内存泄漏倾向"
+    })
 }
 
 /// 从 `jcmd <pid> VM.flags` 里取 `MaxHeapSize`（字节）。
@@ -534,7 +571,14 @@ pub fn parse_class_histogram(text: &str) -> Vec<ClassHisto> {
 // ---------------------------------------------------------------------------
 
 /// 采集 `jvm_info`：堆/GC 利用率（jstat，不停顿）+ VM 版本与参数（jcmd）。
-pub fn jvm_info(app: &crate::App, id: &str) -> Result<serde_json::Value, String> {
+/// `samples > 1` 时执行 `jstat -gcutil <pid> <intervalMs> <samples>` 连续采样，
+/// 额外返回 `gcSamples`（每个采样点一行）与 `gcDelta`（老年代增长、GC 次数/耗时增量）。
+pub fn jvm_info(
+    app: &crate::App,
+    id: &str,
+    samples: usize,
+    interval_ms: usize,
+) -> Result<serde_json::Value, String> {
     let project = app
         .projects
         .iter()
@@ -546,17 +590,46 @@ pub fn jvm_info(app: &crate::App, id: &str) -> Result<serde_json::Value, String>
     let jcmd = jdk_tool(app, &project, "jcmd")?;
 
     let pid_text = pid.to_string();
-    let gc_out = run_tool(
-        &jstat,
-        &["-gcutil", &pid_text],
-        Duration::from_secs(3),
-        64 * 1024,
-    )?;
-    if gc_out.timed_out {
-        return Err("jstat 超时（3s）：目标 JVM 可能已挂起（可用 thread_dump 确认）".into());
-    }
-    let gc = parse_gcutil(&gc_out.stdout)
-        .ok_or_else(|| format!("jstat -gcutil 输出无法解析：{}", tool_text(&gc_out)))?;
+    let (gc, gc_samples, gc_delta) = if samples > 1 {
+        let total_ms = samples as u64 * interval_ms as u64;
+        let interval = interval_ms.to_string();
+        let count = samples.to_string();
+        let gc_out = run_tool(
+            &jstat,
+            &["-gcutil", &pid_text, &interval, &count],
+            Duration::from_millis(total_ms + 5_000),
+            256 * 1024,
+        )?;
+        if gc_out.timed_out {
+            return Err(format!(
+                "jstat 采样超时（{total_ms}ms + 5s）：目标 JVM 可能已挂起（可用 thread_dump 确认）"
+            ));
+        }
+        let rows = parse_gcutil_lines(&gc_out.stdout);
+        if rows.len() < samples {
+            return Err(format!(
+                "jstat 采样输出不足（期望 {samples} 行，得到 {}）：{}",
+                rows.len(),
+                tool_text(&gc_out)
+            ));
+        }
+        let delta = compute_gc_delta(&rows, interval_ms);
+        let gc = rows[samples - 1].clone();
+        (gc, Some(rows), Some(delta))
+    } else {
+        let gc_out = run_tool(
+            &jstat,
+            &["-gcutil", &pid_text],
+            Duration::from_secs(3),
+            64 * 1024,
+        )?;
+        if gc_out.timed_out {
+            return Err("jstat 超时（3s）：目标 JVM 可能已挂起（可用 thread_dump 确认）".into());
+        }
+        let gc = parse_gcutil(&gc_out.stdout)
+            .ok_or_else(|| format!("jstat -gcutil 输出无法解析：{}", tool_text(&gc_out)))?;
+        (gc, None, None)
+    };
 
     let flags_out = run_tool(
         &jcmd,
@@ -579,7 +652,7 @@ pub fn jvm_info(app: &crate::App, id: &str) -> Result<serde_json::Value, String>
         .and_then(|slot| slot.java.as_ref())
         .map(|java| java.uptime());
 
-    Ok(serde_json::json!({
+    let mut info = serde_json::json!({
         "project": project.name,
         "pid": pid,
         "uptime": uptime,
@@ -588,7 +661,14 @@ pub fn jvm_info(app: &crate::App, id: &str) -> Result<serde_json::Value, String>
         "maxHeapBytes": parse_max_heap(&flags),
         "gc": gc,
         "gcNote": "百分比为堆使用率；ygc/fgc 为次数，ygct/fgct/gct 为累计秒数（jstat -gcutil，不触发 GC）"
-    }))
+    });
+    if let Some(rows) = gc_samples {
+        info["samples"] = serde_json::json!(samples);
+        info["intervalMs"] = serde_json::json!(interval_ms);
+        info["gcSamples"] = serde_json::json!(rows);
+        info["gcDelta"] = serde_json::json!(gc_delta);
+    }
+    Ok(info)
 }
 
 /// 参数对 `thread_dump` 输出的裁剪：默认只留非 RUNNABLE 线程（+ 死锁），`all=true` 才全给。
@@ -640,26 +720,11 @@ pub fn shape_thread_dump(
     })
 }
 
-/// `thread_dump`：抓一次线程转储并裁剪返回。
-pub fn thread_dump(
-    app: &crate::App,
-    id: &str,
-    all: bool,
-    filter: &str,
-    max_threads: usize,
-    max_frames: usize,
-) -> Result<serde_json::Value, String> {
-    let project = app
-        .projects
-        .iter()
-        .find(|p| p.id == id)
-        .cloned()
-        .ok_or("项目不存在")?;
-    let pid = running_pid(app, id)?;
-    let jcmd = jdk_tool(app, &project, "jcmd")?;
+/// 抓一次 `jcmd <pid> Thread.print -l` 并解析（失败时带出 attach 错误）。
+fn capture_thread_dump(jcmd: &Path, pid: u32) -> Result<ThreadDump, String> {
     let pid_text = pid.to_string();
     let out = run_tool(
-        &jcmd,
+        jcmd,
         &[&pid_text, "Thread.print", "-l"],
         Duration::from_secs(8),
         4 * 1024 * 1024,
@@ -677,11 +742,124 @@ pub fn thread_dump(
         let detail: String = text.trim().chars().take(600).collect();
         return Err(format!("抓取线程转储失败：{detail}"));
     }
-    let dump = parse_thread_dump(&text);
+    Ok(parse_thread_dump(&text))
+}
+
+/// 分片睡眠并泵事件：多次采样之间的等待不阻塞事件循环（面板日志 / 进程事件照常处理）。
+fn sleep_with_pump(app: &mut crate::App, total_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+        app.pump_events();
+    }
+}
+
+/// `thread_dump`：抓线程转储并裁剪返回；`samples > 1` 时按 `interval_ms` 间隔多次采样，
+/// 返回跨采样重复出现的同栈线程（RUNNABLE → 疑似忙等/自旋/死循环，BLOCKED → 锁竞争）。
+#[allow(clippy::too_many_arguments)]
+pub fn thread_dump(
+    app: &mut crate::App,
+    id: &str,
+    all: bool,
+    filter: &str,
+    max_threads: usize,
+    max_frames: usize,
+    samples: usize,
+    interval_ms: usize,
+) -> Result<serde_json::Value, String> {
+    let project = app
+        .projects
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+        .ok_or("项目不存在")?;
+    let pid = running_pid(app, id)?;
+    let jcmd = jdk_tool(app, &project, "jcmd")?;
+    let mut dumps: Vec<ThreadDump> = Vec::new();
+    for index in 0..samples {
+        dumps.push(capture_thread_dump(&jcmd, pid)?);
+        if index + 1 < samples {
+            sleep_with_pump(app, interval_ms as u64);
+        }
+    }
+    let dump = dumps.last().expect("至少完成一次采样").clone();
     let mut shaped = shape_thread_dump(&dump, all, filter, max_threads, max_frames);
     shaped["project"] = serde_json::json!(project.name);
     shaped["pid"] = serde_json::json!(pid);
+    shaped["samples"] = serde_json::json!(samples);
+    if samples > 1 {
+        shaped["intervalMs"] = serde_json::json!(interval_ms);
+        shaped["recurring"] = analyze_recurring(&dumps);
+    }
     Ok(shaped)
+}
+
+/// 跨采样热点线程：以（线程名 + 归一化栈，栈去行号与括号内信息）为 key 统计出现次数。
+/// 连续多次采样仍停在同一位置的 RUNNABLE 线程是忙等 / 自旋 / 死循环的典型特征；
+/// BLOCKED 则是锁竞争。返回按 RUNNABLE 优先、出现次数降序的前 20 条。
+pub fn analyze_recurring(dumps: &[ThreadDump]) -> serde_json::Value {
+    use std::collections::{BTreeMap, HashSet};
+
+    struct Recur {
+        name: String,
+        count: usize,
+        last_state: Option<String>,
+        frames: Vec<String>,
+    }
+
+    let mut seen: BTreeMap<String, Recur> = BTreeMap::new();
+    for dump in dumps {
+        let mut keys_this_dump: HashSet<String> = HashSet::new();
+        for thread in &dump.threads {
+            let normalized: Vec<String> = thread
+                .stack
+                .iter()
+                .take(10)
+                .map(|frame| frame.split('(').next().unwrap_or(frame).to_owned())
+                .collect();
+            let key = format!("{}\u{1}{}", thread.name, normalized.join("\u{1}"));
+            // 同一次采样内同 key 只计一次。
+            if !keys_this_dump.insert(key.clone()) {
+                continue;
+            }
+            let entry = seen.entry(key).or_insert_with(|| Recur {
+                name: thread.name.clone(),
+                count: 0,
+                last_state: None,
+                frames: normalized.iter().take(5).cloned().collect(),
+            });
+            entry.count += 1;
+            entry.last_state = thread.state.clone();
+        }
+    }
+    let mut rows: Vec<serde_json::Value> = seen
+        .into_values()
+        .filter(|recurring| recurring.count >= 2)
+        .map(|recurring| {
+            serde_json::json!({
+                "name": recurring.name,
+                "samplesSeen": recurring.count,
+                "state": recurring.last_state,
+                "frames": recurring.frames,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let runnable = |v: &serde_json::Value| v["state"].as_str().unwrap_or("").starts_with("RUNNABLE");
+        runnable(b).cmp(&runnable(a)).then_with(|| {
+            b["samplesSeen"].as_u64().unwrap_or(0).cmp(&a["samplesSeen"].as_u64().unwrap_or(0))
+        })
+    });
+    rows.truncate(20);
+    serde_json::json!({
+        "count": rows.len(),
+        "note": "跨采样停在同一栈位置的线程：RUNNABLE → 疑似忙等/自旋/死循环；BLOCKED → 锁竞争。栈已去掉行号，frames 为方法序列前 5 帧",
+        "threads": rows,
+    })
 }
 
 /// `heap_histo`：类直方图 Top N（会触发一次 Full GC，调用方须先确认）。
@@ -721,6 +899,253 @@ pub fn heap_histo(app: &crate::App, id: &str, top: usize) -> Result<serde_json::
         "top": top_rows,
         "note": "GC.class_histogram 默认先做一次 Full GC 只统计存活对象"
     }))
+}
+
+// ---------------------------------------------------------------------------
+// JFR（Java Flight Recorder）
+// ---------------------------------------------------------------------------
+
+/// 数据目录下存放 JFR 录制文件的子目录。
+const JFR_DIR: &str = "jfr";
+/// JFR 录制会话名（同一 JVM 重复 start 会因重名失败，需先 stop）。
+const JFR_SESSION: &str = "javamgr";
+
+/// 数据目录下的 JFR 目录（不存在则创建）。
+fn jfr_dir(app: &crate::App) -> Result<std::path::PathBuf, String> {
+    let dir = app.data_base().join(JFR_DIR);
+    std::fs::create_dir_all(&dir).map_err(|err| format!("无法创建 JFR 目录：{err}"))?;
+    Ok(dir)
+}
+
+/// `jcmd` 输出是否表示目标 JDK 不支持内建 JFR（JDK 11+ / OpenJDK 8u262+ 才有）。
+fn jfr_unsupported(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("unknown diagnostic command")
+        || lower.contains("unrecognized diagnostic command")
+}
+
+/// `jcmd` 输出是否为 JFR 命令失败（区别于成功的启动/停止确认文本）。
+fn jfr_failed(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("exception")
+        || lower.contains("error")
+        || lower.contains("could not")
+        || lower.contains("unable to")
+        || lower.contains("no recordings")
+}
+
+/// `jfr`：控制目标 JVM 的内建 JFR 录制。录制文件固定写到插件数据目录 `jfr/` 下。
+/// `start`（settings=default|profile，可选 durationMs 到时自动停止）；
+/// `dump`（录制中导出快照，录制继续）；`stop`（停止并导出）；
+/// `status`（查看录制状态）；`summary`（用 JDK 的 `jfr` 工具输出事件摘要，需 JDK 11+）。
+pub fn jfr(
+    app: &crate::App,
+    id: &str,
+    action: &str,
+    settings: &str,
+    duration_ms: Option<u64>,
+    path: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let project = app
+        .projects
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+        .ok_or("项目不存在")?;
+    let dir = jfr_dir(app)?;
+    let stamp = crate::runs::now_ms();
+    let named = |kind: &str| dir.join(format!("{}-{kind}-{stamp}.jfr", project.id));
+
+    let run_jcmd = |app: &crate::App, project: &crate::store::Project, cmd: &[&str]| {
+        let jcmd = jdk_tool(app, project, "jcmd")?;
+        let out = run_tool(&jcmd, cmd, Duration::from_secs(15), 256 * 1024)?;
+        if out.timed_out {
+            return Err("jcmd JFR 命令超时（15s）".into());
+        }
+        let text = tool_text(&out);
+        if jfr_unsupported(&text) {
+            return Err(format!(
+                "目标 JDK 不支持内建 JFR（需 JDK 11+ 或 OpenJDK 8u262+）：{text}"
+            ));
+        }
+        Ok(text)
+    };
+    let pid_text_of = |app: &crate::App, id: &str| -> Result<u32, String> {
+        running_pid(app, id)
+    };
+
+    match action {
+        "start" => {
+            if !matches!(settings, "default" | "profile") {
+                return Err("settings 仅支持 default（低开销）或 profile（事件更全，开销略高）".into());
+            }
+            if let Some(ms) = duration_ms
+                && !(1000..=3_600_000).contains(&ms)
+            {
+                return Err("durationMs 范围 1000-3600000（1 秒到 1 小时）".into());
+            }
+            let pid = pid_text_of(app, id)?;
+            let file = named("start");
+            let filename = file.display().to_string();
+            let mut args = vec![
+                pid.to_string(),
+                "JFR.start".to_owned(),
+                format!("name={JFR_SESSION}"),
+                format!("settings={settings}"),
+                format!("filename={filename}"),
+            ];
+            if let Some(ms) = duration_ms {
+                args.push(format!("duration={}s", (ms / 1000).max(1)));
+            }
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let text = run_jcmd(app, &project, &refs)?;
+            if jfr_failed(&text) {
+                let detail: String = text.chars().take(600).collect();
+                return Err(format!(
+                    "JFR.start 失败（若已有同名录制先 stop）：{detail}"
+                ));
+            }
+            Ok(serde_json::json!({
+                "project": project.name,
+                "action": "start",
+                "started": true,
+                "settings": settings,
+                "durationMs": duration_ms,
+                "file": filename,
+                "output": text,
+                "note": "带 durationMs 时到时自动停止并写文件；否则持续录制，用 stop 结束并导出"
+            }))
+        }
+        "dump" => {
+            let pid = pid_text_of(app, id)?;
+            let file = named("dump");
+            let filename = file.display().to_string();
+            let dump_file = format!("filename={filename}");
+            let name_arg = format!("name={JFR_SESSION}");
+            let text = run_jcmd(app, &project, &[&pid.to_string(), "JFR.dump", &name_arg, &dump_file])?;
+            if jfr_failed(&text) {
+                let detail: String = text.chars().take(600).collect();
+                return Err(format!("JFR.dump 失败（确认先 start）：{detail}"));
+            }
+            let size = std::fs::metadata(&file).ok().map(|meta| meta.len());
+            Ok(serde_json::json!({
+                "project": project.name,
+                "action": "dump",
+                "file": filename,
+                "sizeBytes": size,
+                "output": text
+            }))
+        }
+        "stop" => {
+            let pid = pid_text_of(app, id)?;
+            let name_arg = format!("name={JFR_SESSION}");
+            let text = run_jcmd(app, &project, &[&pid.to_string(), "JFR.stop", &name_arg])?;
+            if text.to_lowercase().contains("no recording") {
+                return Err(format!("没有进行中的 JFR 录制（先 start）：{text}"));
+            }
+            if jfr_failed(&text) {
+                let detail: String = text.chars().take(600).collect();
+                return Err(format!("JFR.stop 失败（确认先 start）：{detail}"));
+            }
+            // stop 输出通常含 `written to: <路径>` / `dumped to: <路径>`。
+            let file = text.lines().rev().find_map(|line| {
+                line.split_once("written to:")
+                    .or_else(|| line.split_once("dumped to:"))
+                    .map(|(_, after)| after.trim().trim_end_matches('.').to_owned())
+            });
+            let size = file
+                .as_deref()
+                .and_then(|f| std::fs::metadata(f).ok())
+                .map(|meta| meta.len());
+            Ok(serde_json::json!({
+                "project": project.name,
+                "action": "stop",
+                "stopped": true,
+                "file": file,
+                "sizeBytes": size,
+                "output": text
+            }))
+        }
+        "status" => {
+            let pid = pid_text_of(app, id)?;
+            let name_arg = format!("name={JFR_SESSION}");
+            let text = run_jcmd(app, &project, &[&pid.to_string(), "JFR.check", &name_arg])?;
+            Ok(serde_json::json!({
+                "project": project.name,
+                "action": "status",
+                "output": text
+            }))
+        }
+        "summary" => {
+            let file = match path {
+                Some(name) => {
+                    let name = name.trim();
+                    if name.is_empty()
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name.contains("..")
+                    {
+                        return Err("path 只能是 jfr 目录下的文件名（不允许路径分隔符）".into());
+                    }
+                    let candidate = dir.join(name);
+                    if !candidate.is_file() {
+                        return Err(format!("文件不存在：{}", candidate.display()));
+                    }
+                    candidate
+                }
+                None => {
+                    let prefix = format!("{}-", project.id);
+                    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+                    let entries = std::fs::read_dir(&dir)
+                        .map_err(|err| format!("无法读取 JFR 目录：{err}"))?;
+                    for entry in entries.flatten() {
+                        let candidate = entry.path();
+                        if candidate.extension().and_then(|e| e.to_str()) != Some("jfr") {
+                            continue;
+                        }
+                        let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if !name.starts_with(&prefix) {
+                            continue;
+                        }
+                        let Ok(mtime) = entry.metadata().and_then(|meta| meta.modified()) else {
+                            continue;
+                        };
+                        if best.as_ref().is_none_or(|(time, _)| mtime > *time) {
+                            best = Some((mtime, candidate));
+                        }
+                    }
+                    best.map(|(_, candidate)| candidate)
+                        .ok_or_else(|| "jfr 目录下没有该项目的录制文件（先 start）".to_owned())?
+                }
+            };
+            let jfr_bin = any_jdk_tool("jfr")?;
+            let filename = file.display().to_string();
+            let out = run_tool(&jfr_bin, &["summary", &filename], Duration::from_secs(15), 1024 * 1024)?;
+            if out.timed_out {
+                return Err("jfr summary 超时（15s）".into());
+            }
+            let text = tool_text(&out);
+            if text.is_empty() {
+                return Err(
+                    "jfr summary 无输出：JDK 11+ 才有 jfr 命令行工具；低版本请直接下载 .jfr 文件用 JMC 分析"
+                        .into(),
+                );
+            }
+            let size = std::fs::metadata(&file).ok().map(|meta| meta.len());
+            Ok(serde_json::json!({
+                "project": project.name,
+                "action": "summary",
+                "file": filename,
+                "sizeBytes": size,
+                "summary": text
+            }))
+        }
+        _ => Err(format!(
+            "未知 action：{action}（支持 start / dump / stop / status / summary）"
+        )),
+    }
 }
 
 /// `list_java_processes`：`jcmd -l` 列出本机 JVM，并标注是否由 javamgr 管理。
@@ -791,7 +1216,7 @@ pub fn diagnose(app: &crate::App, id: &str) -> Result<serde_json::Value, String>
     bundle.insert("pid".into(), serde_json::json!(pid));
     bundle.insert("state".into(), serde_json::json!(mcp_state(app, id)));
 
-    match jvm_info(app, id) {
+    match jvm_info(app, id, 1, 1000) {
         Ok(info) => {
             bundle.insert("info".into(), info);
         }
@@ -863,6 +1288,72 @@ fn mcp_state(app: &crate::App, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_gcutil_lines_for_sampling() {
+        let text = "S0     S1     E      O      M     CCS    YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT\n  0.00  12.50  45.10  33.20  92.30  88.10      7     0.120     2     0.400     1     0.010     0.530\n  0.00  12.50  61.00  40.50  92.30  88.10      9     0.160     2     0.400     1     0.010     0.570\n";
+        let rows = parse_gcutil_lines(text);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].old, Some(33.2));
+        assert_eq!(rows[1].old, Some(40.5));
+        assert_eq!(rows[1].ygc, Some(9.0));
+        assert!(parse_gcutil_lines("no header here").is_empty());
+    }
+
+    #[test]
+    fn computes_gc_delta_across_samples() {
+        let rows = parse_gcutil_lines(
+            "S0 S1 E O M CCS YGC YGCT FGC FGCT CGC CGCT GCT\n 0 0 45.1 33.2 92.3 88.1 7 0.120 2 0.400 1 0.010 0.530\n 0 0 61.0 40.5 92.3 88.1 9 0.160 2 0.400 1 0.010 0.570\n",
+        );
+        let delta = compute_gc_delta(&rows, 500);
+        assert_eq!(delta["oldGrowthPercent"], serde_json::json!(7.3));
+        assert_eq!(delta["ygcIncrease"], serde_json::json!(2.0));
+        assert_eq!(delta["fgcIncrease"], serde_json::json!(0.0));
+        assert_eq!(delta["gctIncreaseSeconds"], serde_json::json!(0.04));
+        assert_eq!(delta["sampleCount"], serde_json::json!(2));
+        assert_eq!(delta["elapsedMs"], serde_json::json!(500));
+    }
+
+    #[test]
+    fn recurring_threads_detected_across_samples() {
+        let thread = |name: &str, state: &str, frames: &[&str]| ThreadInfo {
+            name: name.to_owned(),
+            daemon: false,
+            state: Some(state.to_owned()),
+            stack: frames.iter().map(|f| format!("{f}(Foo.java:1)")).collect(),
+        };
+        let spin_frames = ["a.b.C.run", "a.b.D.loop"];
+        let dump = |other_stack: &[&str]| ThreadDump {
+            threads: vec![
+                thread("spin", "RUNNABLE", &spin_frames),
+                thread("other", "WAITING", other_stack),
+            ],
+            ..Default::default()
+        };
+        let dumps = vec![
+            dump(&["x.Y.wait"]),
+            dump(&["x.Y.wait2"]),
+            dump(&["x.Y.wait3"]),
+        ];
+        let out = analyze_recurring(&dumps);
+        let threads = out["threads"].as_array().expect("threads array");
+        assert_eq!(threads.len(), 1, "只有跨采样同栈的 spin 线程入选：{out}");
+        assert_eq!(threads[0]["name"], "spin");
+        assert_eq!(threads[0]["samplesSeen"], 3);
+        assert_eq!(threads[0]["state"], "RUNNABLE");
+        assert_eq!(threads[0]["frames"][0], "a.b.C.run");
+        // 单次采样不产生 recurring。
+        let out = analyze_recurring(&dumps[..1].to_vec());
+        assert_eq!(out["count"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn jfr_unsupported_detector() {
+        assert!(jfr_unsupported("Unknown diagnostic command"));
+        assert!(!jfr_unsupported("Recording 1 started"));
+        assert!(jfr_failed("java.lang.IllegalStateException"));
+        assert!(!jfr_failed("Recording 1 started"));
+    }
 
     #[test]
     fn parses_jstat_gcutil_jdk17_and_jdk8() {
