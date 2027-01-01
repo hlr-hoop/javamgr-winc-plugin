@@ -72,7 +72,10 @@ output, a 5-second grace period does. Starting an already-running project is a n
     requires `confirm=true` — triggers a Full GC), `diagnose` (one-shot snapshot), `list_java_processes`
     (`jcmd -l`)
   - databases & middleware (10): `db_list`, `db_test`, `db_query` (SQL script; on Redis runs one
-    command; on ES points to `es_search` / `es_request`), `db_add` (5 engines; SSH tunnel or
+    command; on ES points to `es_search` / `es_request`; optional `useDatabase` / `useSchema`
+    override the database / PostgreSQL search_path for one call without changing config — the
+    panel SQL query section has database/schema dropdowns plus a "刷新库 / schema" button that
+    pulls live lists from the server on a background thread), `db_add` (5 engines; SSH tunnel or
     `proxy`), `db_remove`, `db_version`, `redis_command` (RESP2; destructive commands need
     `confirm=true`), `redis_eval` (EVAL / EVALSHA), `es_search` (query / queryString / body),
     `es_request` (any HTTP path/method)
