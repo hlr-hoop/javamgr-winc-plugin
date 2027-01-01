@@ -67,17 +67,18 @@ pub fn parse_log(input: &str) -> Result<ParsedSql, String> {
     let mut used_count = 0usize;
 
     for (i, block) in blocks.iter().enumerate() {
+        let has_params_line = block.params_raw.is_some();
         let params = match &block.params_raw {
             Some(raw) => parse_parameters(raw),
-            None => {
-                warnings.push(format!(
-                    "第 {} 条 SQL 未找到对应的 Parameters 行，仅替换已匹配占位符",
-                    i + 1
-                ));
-                Vec::new()
-            }
+            None => Vec::new(),
         };
         let (out_sql, used, total_q) = substitute(&block.sql, &params);
+        if !has_params_line && total_q > 0 {
+            warnings.push(format!(
+                "第 {} 条 SQL 有未匹配的 `?` 占位符，但未找到对应的 Parameters 行",
+                i + 1
+            ));
+        }
         param_count += params.len();
         used_count += used;
         if used < total_q {
@@ -220,15 +221,23 @@ fn is_type_name(s: &str) -> bool {
     if s.is_empty() || s.contains(char::is_whitespace) {
         return false;
     }
-    if s == "byte[]" || s == "bytes" {
+    // 去掉数组后缀（如 String[] / int[] / byte[]）后校验基类型名。
+    let base = s.strip_suffix("[]").unwrap_or(s);
+    if matches!(
+        base,
+        "byte" | "int" | "long" | "short" | "char" | "boolean" | "float" | "double"
+    ) {
         return true;
     }
-    // MyBatis 打印的是 getSimpleName()，类名以大写字母或 $ 开头。
-    let first = s.as_bytes()[0];
-    if !(first.is_ascii_uppercase() || first == b'$') {
+    // MyBatis 打印 getSimpleName()（首字母大写或 $），部分拦截器打印全限定类名
+    // （如 java.sql.Timestamp / java.time.LocalDateTime），末段类名大写开头即可。
+    let simple = base.rsplit('.').next().unwrap_or(base);
+    let b = simple.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_uppercase() || b[0] == b'$') {
         return false;
     }
-    s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'[' | b']'))
+    base.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$'))
 }
 
 fn simple_type(ty: &str) -> &str {
@@ -268,7 +277,7 @@ fn is_numeric_type(ty: &str) -> bool {
 fn is_jdbc_string_type(ty: &str) -> bool {
     matches!(
         simple_type(ty),
-        "VARCHAR" | "CHAR" | "NVARCHAR" | "NCHAR" | "LONGVARCHAR" | "NVARCHAR" | "CHARACTER" | "CLOB"
+        "VARCHAR" | "CHAR" | "NVARCHAR" | "NCHAR" | "LONGVARCHAR" | "CHARACTER" | "CLOB"
     )
 }
 
@@ -584,6 +593,22 @@ mod tests {
         assert!(r.warnings.is_empty(), "不应有告警: {:?}", r.warnings);
         let expected = "UPDATE t SET a=9223372036854775807, b=3.14159, c=-2.5E-4, d=TRUE, e='2026-12-31', f='2026-12-31 23:59:59.123', g='10:30:15', h='2026-12-31', i='order-2026-01', j='PAID', k='M', l=NULL, m=42, n=TRUE, o='JDBC自带引号', p='[B@1234', q='普通文本'";
         assert_eq!(r.sql, expected);
+    }
+
+
+    #[test]
+    fn no_param_sql_without_parameters_line_has_no_warning() {
+        let r = parse_log("==> Preparing: SELECT 1 FROM dual").unwrap();
+        assert_eq!(r.sql, "SELECT 1 FROM dual");
+        assert!(r.warnings.is_empty(), "不应误报缺参数行告警: {:?}", r.warnings);
+    }
+
+    #[test]
+    fn fully_qualified_and_primitive_array_types() {
+        let input = "==> Preparing: UPDATE t SET ts=?, arr=?, nm=? WHERE id=?\n==> Parameters: 2026-01-02 03:04:05(java.sql.Timestamp), [I@abc123(int[]), hello(String), 5(Long)";
+        let r = parse_log(input).unwrap();
+        assert_eq!(r.sql, "UPDATE t SET ts='2026-01-02 03:04:05', arr='[I@abc123', nm='hello' WHERE id=5");
+        assert!(r.warnings.is_empty());
     }
 
     #[test]

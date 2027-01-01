@@ -2414,7 +2414,11 @@ impl App {
                         parsed.statement_count, parsed.used_count
                     );
                     if !parsed.warnings.is_empty() {
-                        msg.push_str(&format!("；注意：{}", parsed.warnings.join("；")));
+                        let shown: Vec<&str> = parsed.warnings.iter().take(3).map(String::as_str).collect();
+                        msg.push_str(&format!("；注意：{}", shown.join("；")));
+                        if parsed.warnings.len() > 3 {
+                            msg.push_str(&format!("（等共 {} 条注意项）", parsed.warnings.len()));
+                        }
                     }
                     // 同步填入下方 SQL 输入框，用户可直接点「执行 SQL / 脚本」。
                     self.sql_text = parsed.sql.clone();

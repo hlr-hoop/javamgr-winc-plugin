@@ -1187,6 +1187,9 @@ fn db_query_section(app: &App, db: &Database) -> Vec<Value> {
         nodes.extend(db_catalog_pickers(app, db));
         nodes.extend(mybatis_parse_nodes(app));
     }
+    if !db.is_redis() && !db.is_es() {
+        nodes.push(muted("SQL 输入框（解析结果已填入这里，可直接编辑后执行）："));
+    }
     nodes.extend([
         json!({
             "type": "input",
