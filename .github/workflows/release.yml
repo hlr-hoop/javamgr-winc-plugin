@@ -126,12 +126,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin main
-          if git diff --quiet -- plugins/javamgr/plugin.json; then
+          git add plugins/javamgr/plugin.json
+          if git diff --cached --quiet -- plugins/javamgr/plugin.json; then
             echo "manifest already up to date"
           else
-            git add plugins/javamgr/plugin.json
             git commit -m "chore(javamgr): record $TAG binaries"
+            git pull --rebase origin main
             git push origin HEAD:main
           fi
       - name: Publish GitHub Release assets
